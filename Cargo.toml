@@ -4,6 +4,11 @@ version = "0.0.0"
 edition = "2024"
 
 [dependencies]
+bevy = { version = "0.20", default-features = false, features = [
+    "std",
+    "bevy_color",
+    "bevy_log",
+] }
 
 [lints.rust]
 missing_docs = "allow"
