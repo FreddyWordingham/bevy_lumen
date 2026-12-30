@@ -1,8 +1,8 @@
-use std::f32::consts::{FRAC_PI_2, PI};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 
 use bevy::prelude::*;
 
-use crate::types::DirectionalLight;
+use crate::{resources::LightingSettings, types::DirectionalLight};
 
 /// Global lighting settings. Default is noon. Linear RGB values include strength.
 #[derive(Resource, Clone, Copy, Debug)]
@@ -27,7 +27,7 @@ pub struct Lighting {
 
 impl Default for Lighting {
     fn default() -> Self {
-        Self::at_hour(12.0)
+        Self::at_time(0.5, &LightingSettings::default())
     }
 }
 
@@ -57,39 +57,44 @@ impl Lighting {
     }
 
     /// Advance the day without resetting quality flags or the shadow length cap.
-    pub fn set_hour(&mut self, hour: f32) {
-        let day = Self::at_hour(hour);
-        self.directional_light = day.directional_light;
-        self.outdoor_ambient = day.outdoor_ambient;
-        self.indoor_ambient = day.indoor_ambient;
-        self.point_light_scale = day.point_light_scale;
+    pub fn set_time(&mut self, time: f32, settings: &LightingSettings) {
+        let lighting = Self::at_time(time, settings);
+
+        self.directional_light = lighting.directional_light;
+        self.outdoor_ambient = lighting.outdoor_ambient;
+        self.indoor_ambient = lighting.indoor_ambient;
+        self.point_light_scale = lighting.point_light_scale;
     }
 
-    /// A continuous art-directed day.
-    /// Sunrise is at 06:00 and sunset at 18:00.
-    /// Finite hours wrap every 24 hours.
-    /// Non-finite inputs fall back to noon.
-    pub fn at_hour(hour: f32) -> Self {
-        let hour = if hour.is_finite() { hour.rem_euclid(24.0) } else { 12.0 };
-        let theta = (hour - 6.0) * PI / 12.0;
+    pub fn at_time(time: f32, settings: &LightingSettings) -> Self {
+        let theta = settings.cycle_angle(time);
         let above = theta.sin();
+
         let smooth = |v: f32| {
             let x = v.clamp(0.0, 1.0);
             x * x * (3.0 - 2.0 * x)
         };
-        let sky = smooth((above + 0.26) / 0.80);
-        let noon = smooth(above / 0.68);
-        let direct = smooth(above / 0.20);
+
+        let sky = smooth((above + 0.26) / 0.80); // Ambient lighting and point light multiplier
+        let noon = smooth(above / 0.68); // Directional light colour
+        let direct = smooth(above / 0.20); // Directional light intensity
+
         let directional_light = DirectionalLight {
             azimuth: (-theta.cos()).atan2(0.65) + FRAC_PI_2,
-            elevation: above * 1.07,
-            radiance: Vec3::new(1.05, 0.46, 0.15).lerp(Vec3::new(0.79, 0.76, 0.64), noon) * direct,
+            elevation: above * settings.max_elevation,
+            radiance: settings.horizon_radiance.lerp(settings.peak_radiance, noon) * direct,
         };
+
+        let outdoor_ambient = settings.night_outdoor_ambient.lerp(settings.day_outdoor_ambient, sky);
+        let indoor_ambient = settings.night_indoor_ambient.lerp(settings.day_indoor_ambient, sky);
+        let point_light_scale =
+            settings.night_point_light_scale + (settings.day_point_light_scale - settings.night_point_light_scale) * sky;
+
         Self {
             directional_light,
-            outdoor_ambient: Vec3::new(0.065, 0.104, 0.215).lerp(Vec3::new(0.40, 0.48, 0.59), sky),
-            indoor_ambient: Vec3::new(0.058, 0.066, 0.105).lerp(Vec3::new(0.30, 0.30, 0.34), sky),
-            point_light_scale: 1.0 - 0.57 * sky,
+            outdoor_ambient,
+            indoor_ambient,
+            point_light_scale,
             max_shadow_length: 14.0,
             static_shadows: true,
             dynamic_shadows: true,
