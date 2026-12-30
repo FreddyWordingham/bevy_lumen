@@ -1,10 +1,10 @@
-use std::f32::consts::FRAC_PI_2;
-
 use bevy::prelude::*;
 
 use crate::{resources::LightingSettings, types::DirectionalLight};
 
-/// Global lighting settings. Default is noon. Linear RGB values include strength.
+/// Current lighting and render controls.
+/// Defaults to the midpoint of the cycle.
+/// Linear RGB values include strength.
 #[derive(Resource, Clone, Copy, Debug)]
 pub struct Lighting {
     /// The single directional light.
@@ -35,7 +35,7 @@ impl Lighting {
     /// Maximum horizontal run of a rendered sun shadow, in metres.
     pub const MAX_SHADOW_LENGTH: f32 = 1024.0;
 
-    fn shadow_limit(&self) -> f32 {
+    const fn shadow_limit(&self) -> f32 {
         if self.max_shadow_length.is_nan() {
             return 0.0;
         }
@@ -49,6 +49,7 @@ impl Lighting {
     /// Uses the same maximum run as the renderer, independent of visual quality switches.
     /// Set gameplay brightness separately.
     /// Returns zero at night or for invalid sun or height inputs.
+    #[must_use]
     pub fn grid_sun_ray(&self, height: f32) -> Vec2 {
         if !height.is_finite() || !self.directional_light.azimuth.is_finite() || !self.directional_light.elevation.is_finite() {
             return Vec2::ZERO;
@@ -56,7 +57,8 @@ impl Lighting {
         -self.directional_light.shadow_offset(height, self.shadow_limit())
     }
 
-    /// Advance the day without resetting quality flags or the shadow length cap.
+    /// Resample at a fractional time without resetting quality flags or the shadow length cap.
+    /// Time wraps as in [`Self::at_time`].
     pub fn set_time(&mut self, time: f32, settings: &LightingSettings) {
         let lighting = Self::at_time(time, settings);
 
@@ -66,35 +68,40 @@ impl Lighting {
         self.point_light_scale = lighting.point_light_scale;
     }
 
+    /// Evaluate a fractional cycle.
+    /// Finite times wrap modulo one, including negative times.
+    /// Non-finite times use 0.5.
+    /// Invalid settings fall back to the default profile.
+    ///
+    /// ```
+    /// use bevy_lumen::prelude::*;
+    ///
+    /// let mut settings = LightingSettings::default();
+    /// settings.day_cycle.sunrise = 0.2;
+    /// settings.day_cycle.sunset = 0.8;
+    /// settings.day_cycle.twilight = 0.05;
+    /// settings.directional_light.noon_azimuth = 0.0;
+    /// let mut sky = Lighting::at_time(0.5, &settings);
+    /// assert!(sky.grid_sun_ray(2.8).x > 0.0);
+    /// sky.set_time(1.0, &settings);
+    /// assert!(sky.directional_light.elevation < 0.0);
+    /// ```
+    #[must_use]
     pub fn at_time(time: f32, settings: &LightingSettings) -> Self {
-        let theta = settings.cycle_angle(time);
-        let above = theta.sin();
-
-        let smooth = |v: f32| {
-            let x = v.clamp(0.0, 1.0);
-            x * x * (3.0 - 2.0 * x)
+        let settings = if settings.is_valid() {
+            settings
+        } else {
+            &LightingSettings::default()
         };
-
-        let sky = smooth((above + 0.26) / 0.80); // Ambient lighting and point light multiplier
-        let noon = smooth(above / 0.68); // Directional light colour
-        let direct = smooth(above / 0.20); // Directional light intensity
-
-        let directional_light = DirectionalLight {
-            azimuth: (-theta.cos()).atan2(0.65) + FRAC_PI_2,
-            elevation: above * settings.max_elevation,
-            radiance: settings.horizon_radiance.lerp(settings.peak_radiance, noon) * direct,
-        };
-
-        let outdoor_ambient = settings.night_outdoor_ambient.lerp(settings.day_outdoor_ambient, sky);
-        let indoor_ambient = settings.night_indoor_ambient.lerp(settings.day_indoor_ambient, sky);
-        let point_light_scale =
-            settings.night_point_light_scale + (settings.day_point_light_scale - settings.night_point_light_scale) * sky;
+        let phase = settings.day_cycle.sample(time);
+        let ambient = &settings.ambient_light;
+        let points = &settings.point_light;
 
         Self {
-            directional_light,
-            outdoor_ambient,
-            indoor_ambient,
-            point_light_scale,
+            directional_light: settings.directional_light.sample(&phase),
+            outdoor_ambient: ambient.night_outdoor.lerp(ambient.day_outdoor, phase.daylight),
+            indoor_ambient: ambient.night_indoor.lerp(ambient.day_indoor, phase.daylight),
+            point_light_scale: (points.day_scale - points.night_scale).mul_add(phase.daylight, points.night_scale),
             max_shadow_length: 14.0,
             static_shadows: true,
             dynamic_shadows: true,
