@@ -4,3 +4,21 @@ version = "0.0.0"
 edition = "2024"
 
 [dependencies]
+
+[lints.rust]
+missing_docs = "allow"
+unreachable_pub = "deny"
+unsafe_code = "forbid"
+
+[lints.clippy]
+absolute_paths = "deny"
+cargo = { level = "warn", priority = -1 }
+complexity = { level = "warn", priority = -1 }
+correctness = { level = "deny", priority = -1 }
+nursery = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+perf = { level = "warn", priority = -1 }
+style = { level = "warn", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+multiple_crate_versions = "allow"
+redundant_pub_crate = "allow"
