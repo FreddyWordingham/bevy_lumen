@@ -1,6 +1,8 @@
 #[cfg(feature = "render")]
 mod atlas_state;
 #[cfg(feature = "render")]
+mod cached_shadow;
+#[cfg(feature = "render")]
 mod candidate;
 mod cell_light;
 mod cycle_sample;
@@ -17,6 +19,8 @@ mod shadow_mobility;
 
 #[cfg(feature = "render")]
 pub(crate) use atlas_state::AtlasState;
+#[cfg(feature = "render")]
+pub(crate) use cached_shadow::CachedShadow;
 #[cfg(feature = "render")]
 pub(crate) use candidate::Candidate;
 pub use cell_light::CellLight;

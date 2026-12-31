@@ -4,8 +4,8 @@ use bevy::{
     prelude::*,
     render::{
         render_resource::{
-            BindGroupEntries, Extent3d, LoadOp, Operations, RenderPassColorAttachment, RenderPassDescriptor, StoreOp,
-            TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
+            BindGroupEntries, CommandEncoder, Extent3d, LoadOp, Operations, RawBufferVec, RenderPassColorAttachment,
+            RenderPassDescriptor, StoreOp, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
         },
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
         sync_world::MainEntity,
@@ -50,6 +50,54 @@ fn attachment(view: &TextureView) -> RenderPassColorAttachment<'_> {
             store: StoreOp::Store,
         },
     }
+}
+
+/// A suffix of zero-opacity quads means a partial update.
+fn render_mask(
+    encoder: &mut CommandEncoder,
+    label: &str,
+    output: &TextureView,
+    data: &RawBufferVec<[f32; 3]>,
+    split: usize,
+    p: &Pipelines,
+) -> Option<()> {
+    let count = u32::try_from(data.len()).ok()?;
+
+    let split = u32::try_from(split).ok()?;
+
+    let mut color = attachment(output);
+
+    // Preserve the previous contents when only
+    // some atlas tiles are being updated.
+    if split < count {
+        color.ops.load = LoadOp::Load;
+    }
+
+    let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+        label: Some(label),
+
+        color_attachments: &[Some(color)],
+
+        ..default()
+    });
+
+    if count > 0 {
+        pass.set_vertex_buffer(0, *data.buffer()?.slice(..));
+
+        // First overwrite dirty rectangles with zero.
+        if split < count {
+            pass.set_pipeline(&p.clear);
+
+            pass.draw(split..count, 0..1);
+        }
+
+        // Then render the replacement shadow geometry.
+        pass.set_pipeline(&p.mask);
+
+        pass.draw(0..split, 0..1);
+    }
+
+    Some(())
 }
 
 /// Render shadow masks, point lights and final illumination.
@@ -100,7 +148,7 @@ pub(crate) fn draw(
     // Prepare the fixed-resolution shadow atlas.
     // --------------------------------------------------------
 
-    let has_shadows = !frame.atlas_vertices.is_empty();
+    let has_shadows = !frame.atlas_state.previous.is_empty();
 
     let atlas: &TextureView = if has_shadows {
         frame
@@ -132,34 +180,33 @@ pub(crate) fn draw(
     let encoder = context.command_encoder();
 
     // --------------------------------------------------------
-    // Passes 1 and 2. Render both shadow masks.
+    // Pass 1. Render directional shadows.
     // --------------------------------------------------------
 
-    for (label, output, data, enabled) in [
-        ("lumen sun mask", mask, &frame.vertices, true),
-        ("lumen atlas", atlas, &frame.atlas_vertices, has_shadows),
-    ] {
-        if !enabled {
-            continue;
-        }
+    if render_mask(encoder, "lumen sun mask", mask, &frame.vertices, frame.vertices.len(), p).is_none() {
+        return;
+    }
 
-        let Ok(count) = u32::try_from(data.len()) else {
-            return;
-        };
+    // --------------------------------------------------------
+    // Pass 2. Refresh the point shadow atlas when required.
+    // --------------------------------------------------------
 
-        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-            label: Some(label),
-            color_attachments: &[Some(attachment(output))],
-            ..default()
-        });
-
-        if count > 0
-            && let Some(buffer) = data.buffer()
+    if frame.atlas_state.pending {
+        if render_mask(
+            encoder,
+            "lumen atlas",
+            atlas,
+            &frame.atlas_vertices,
+            frame.atlas_state.split,
+            p,
+        )
+        .is_none()
         {
-            pass.set_pipeline(&p.mask);
-            pass.set_vertex_buffer(0, *buffer.slice(..));
-            pass.draw(0..count, 0..1);
+            return;
         }
+
+        // The update has now been encoded successfully.
+        frame.atlas_state.pending = false;
     }
 
     // --------------------------------------------------------

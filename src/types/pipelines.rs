@@ -13,9 +13,11 @@ use bevy::{
 
 use crate::constants::{MASK, POINT_MAP};
 
-/// GPU pipelines shared by cameras using the same
-/// main texture format.
+/// GPU pipelines shared by cameras using the same main texture format.
 pub(crate) struct Pipelines {
+    /// Replace existing mask values with supplied opacity.
+    pub(crate) clear: RenderPipeline,
+    /// Combine overlapping shadows using maximum opacity.
     pub(crate) mask: RenderPipeline,
     pub(crate) points: RenderPipeline,
     pub(crate) composite: RenderPipeline,
@@ -114,6 +116,8 @@ impl Pipelines {
             })
         };
 
+        let clear = build("mask_vertex", "mask_fragment", MASK, &vertices, None);
+
         let mask = build("mask_vertex", "mask_fragment", MASK, &vertices, blend(BlendOperation::Max));
 
         let points = build(
@@ -138,6 +142,7 @@ impl Pipelines {
         });
 
         Self {
+            clear,
             mask,
             points,
             composite,

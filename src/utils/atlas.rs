@@ -5,7 +5,7 @@ use bevy::{math::Affine2, prelude::*};
 use crate::{
     components::ShadowAtlasSettings,
     constants::TEXELS_PER_ATLAS_AXIS,
-    types::{Candidate, Frame},
+    types::{AtlasState, Candidate, Frame},
 };
 
 /// Largest projected diameter in physical pixels for a unit-radius light.
@@ -22,9 +22,11 @@ const fn area(side: u16) -> u32 {
 /// Map an aligned area offset to a square in Morton order.
 pub(crate) fn tile(cursor: u32, side: u16) -> Vec3 {
     debug_assert_eq!(cursor % area(side), 0);
+
     debug_assert!(cursor + area(side) <= area(TEXELS_PER_ATLAS_AXIS));
 
     let (mut x, mut y, mut span) = (0, 0, TEXELS_PER_ATLAS_AXIS);
+
     while span > side {
         span /= 2;
 
@@ -59,13 +61,15 @@ pub(crate) fn allocate(lamps: &mut [Candidate], frame: &mut Frame, settings: Sha
 
     let mut spare = area(TEXELS_PER_ATLAS_AXIS);
 
-    // Reserve minimum tiles and retain requested resolution.
+    // Reserve minimum tiles and retain
+    // requested resolutions.
     for lamp in &*lamps {
         state.previous.insert(lamp.id, lamp.desired);
+
         spare -= area(lamp.side);
     }
 
-    // Upgrade one resolution tier at a time.
+    // Preserve Stage 6C's tiered upgrades.
     let mut side = settings.min_tile;
 
     while side < settings.max_tile && spare >= 3 * area(side) {
@@ -84,42 +88,157 @@ pub(crate) fn allocate(lamps: &mut [Candidate], frame: &mut Frame, settings: Sha
         side *= 2;
     }
 
+    // Release any light that is no longer admitted.
+    state.lights.retain(|id, _| state.previous.contains_key(id));
+
+    // Preserve compatible tile locations.
+    place(lamps, state);
+
+    // Generate GPU work only where necessary.
+    let counts = queue_tiles(lamps, frame, frame.atlas.is_some());
+
+    let state = &mut frame.atlas_state;
+
+    let report = settings
+        .log_allocations
+        .then_some((counts, dropped, state.projected, state.redrawn));
+
+    if report.is_some() && report != state.last {
+        info!(
+            "Atlas [64, 128, 256, 512, 1024, 2048] = \
+             {counts:?}, dropped {dropped}, \
+             projected {}, redraw {}, reused {}",
+            state.projected,
+            state.redrawn,
+            lamps.len() - state.redrawn,
+        );
+    }
+
+    state.last = report;
+}
+
+/// Reserve surviving owners first within each size.
+///
+/// One flag per 64 by 64 square, expressed in the same Morton order as `tile()`.
+fn place(lamps: &mut [Candidate], state: &AtlasState) {
+    const UNIT: usize = 64 * 64;
+
+    let mut used = [false; area(TEXELS_PER_ATLAS_AXIS) as usize / UNIT];
+
     // Larger squares must be placed first.
     lamps.sort_unstable_by_key(|l| (Reverse(l.side), l.id));
 
-    let mut cursor = 0;
+    // Process lights with equal tile sizes together.
+    for group in lamps.chunk_by_mut(|a, b| a.side == b.side) {
+        let step = area(group[0].side) as usize / UNIT;
+
+        // Retain compatible previous allocations.
+        for lamp in &mut *group {
+            lamp.cursor = None;
+
+            if let Some((old, side)) = state.lights[&lamp.id].slot
+                && side == lamp.side
+            {
+                let start = old as usize / UNIT;
+
+                let block = &mut used[start..start + step];
+
+                if !block.contains(&true) {
+                    block.fill(true);
+
+                    lamp.cursor = Some(old);
+                }
+            }
+        }
+
+        // Find unused aligned regions of this size.
+        let mut free = used
+            .chunks_exact_mut(step)
+            .enumerate()
+            .filter(|(_, block)| !block.contains(&true));
+
+        // Assign the remaining lights.
+        for lamp in group.iter_mut().filter(|l| l.cursor.is_none()) {
+            let (i, block) = free.next().expect("admitted squares fit");
+
+            block.fill(true);
+
+            lamp.cursor = Some(u32::try_from(i).unwrap() * area(lamp.side));
+        }
+    }
+}
+
+/// Prepare data for a full redraw, a partial redraw,
+/// or a cache hit.
+fn queue_tiles(lamps: &mut [Candidate], frame: &mut Frame, has_texture: bool) -> [usize; 6] {
+    let state = &mut frame.atlas_state;
+
+    // A missing texture or previously skipped rendering
+    // pass requires a complete refresh.
+    let refresh = state.pending || !has_texture;
 
     let mut counts = [0; 6];
 
-    for lamp in lamps {
+    state.redrawn = 0;
+
+    for lamp in &mut *lamps {
+        let cursor = lamp.cursor.expect("placed tile");
+
         let rect = tile(cursor, lamp.side);
 
-        cursor += area(lamp.side);
+        let cache = state.lights.get_mut(&lamp.id).unwrap();
+
+        let slot = Some((cursor, lamp.side));
+
+        // A tile relocation or resolution change
+        // invalidates its GPU contents.
+        cache.dirty |= refresh || cache.slot != slot;
+
+        cache.slot = slot;
+
+        if cache.dirty {
+            state.redrawn += 1;
+
+            for (local, opacity) in cache.vertices() {
+                let p = local_to_atlas_space(local, rect);
+
+                frame.atlas_vertices.push([p.x, p.y, opacity]);
+            }
+        }
 
         counts[lamp.side.ilog2() as usize - 6] += 1;
 
-        // Convert the previously generated local geometry
-        // into atlas clip space.
-        for v in &mut frame.atlas_vertices.values_mut()[lamp.vertices.clone()] {
-            let p = local_to_atlas_space(vec2(v[0], v[1]), rect);
-            v[0] = p.x;
-            v[1] = p.y;
-        }
-
-        // Preserve Stage 6B's GPU instance layout.
+        // Every light still needs an instance,
+        // including those with cached shadow maps.
         lamp.instance[9..].copy_from_slice(&rect.to_array());
 
         frame.points.push(lamp.instance);
     }
 
-    let report = settings.log_allocations.then_some((counts, dropped));
+    // Record the end of the actual shadow geometry.
+    state.split = frame.atlas_vertices.len();
 
-    if report.is_some() && report != state.last {
-        info!(
-            "Atlas [64, 128, 256, 512, 1024, 2048] = \
-             {counts:?}, dropped {dropped}"
-        );
+    state.pending = state.redrawn > 0;
+
+    let partial = state.redrawn < lamps.len();
+
+    // Append zero-opacity clearing quads for
+    // partial atlas updates.
+    for lamp in &*lamps {
+        let cache = state.lights.get_mut(&lamp.id).unwrap();
+
+        if partial && cache.dirty {
+            let rect = Vec3::from_slice(&lamp.instance[9..]);
+
+            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let p = local_to_atlas_space(vec2(x, y), rect);
+
+                frame.atlas_vertices.push([p.x, p.y, 0.0]);
+            }
+        }
+
+        cache.dirty = false;
     }
 
-    state.last = report;
+    counts
 }

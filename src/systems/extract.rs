@@ -97,8 +97,7 @@ fn point_instance(light: &PointLight, pos: Vec2, scale: f32, clip: Affine2, boun
     ])
 }
 
-/// Project once. Reserve atlas space only for lamps
-/// that produce triangles.
+/// Project once. Reserve atlas space only for lamps that produce triangles.
 fn pack_lights(
     visible: &mut Vec<Candidate>,
     frame: &mut Frame,
@@ -108,8 +107,7 @@ fn pack_lights(
     mesh: &mut ShadowMesh,
     settings: ShadowAtlasSettings,
 ) {
-    // Higher priority first, then larger radius,
-    // then a deterministic entity tie-breaker.
+    // Preserve Stage 6C's admission priorities.
     visible.sort_unstable_by(|a, b| {
         b.priority
             .cmp(&a.priority)
@@ -117,71 +115,63 @@ fn pack_lights(
             .then_with(|| a.id.cmp(&b.id))
     });
 
+    let state = &mut frame.atlas_state;
+
     let mut remaining = settings.capacity();
 
     let mut dropped = 0;
 
-    visible.retain_mut(|lamp| {
-        let light = &lamp.light;
+    state.projected = 0;
 
-        let pos = lamp.pos;
+    visible.retain(|lamp| {
+        // Once full, only determine whether the light
+        // can safely skip shadows.
+        if remaining == 0 {
+            let mut blocked = false;
 
-        let start = frame.atlas_vertices.len();
+            index.visit_point(&lamp.light, lamp.pos, sky.dynamic_shadows, |id, fp| {
+                if !blocked && casters.contains(id) {
+                    mesh.clear();
 
-        let mut blocked = false;
+                    mesh.point(fp, &lamp.light, lamp.pos);
 
-        index.visit_point(light, pos, sky.dynamic_shadows, |entity, fp| {
-            // Once we know this light requires a tile,
-            // avoid further projection if the atlas is full.
-            if blocked && remaining == 0 {
-                return;
+                    state.projected += 1;
+
+                    blocked = !mesh.triangles.is_empty();
+                }
+            });
+
+            if blocked {
+                dropped += 1;
+            } else {
+                frame.points.push(lamp.instance);
             }
 
-            let Ok(caster) = casters.get(entity) else {
-                return;
-            };
+            return false;
+        }
 
-            mesh.clear();
+        // Retrieve or create this light's cache.
+        let cache = state.lights.entry(lamp.id).or_default();
 
-            mesh.point(fp, light, pos);
+        cache.begin(lamp);
 
-            if mesh.triangles.is_empty() {
-                return;
-            }
+        // Find the light's current set of occluders.
+        index.visit_point(&lamp.light, lamp.pos, sky.dynamic_shadows, |id, fp| {
+            if let Ok(caster) = casters.get(id) {
+                let opacity = caster.opacity.clamp(0.0, 1.0);
 
-            blocked = true;
-
-            if remaining == 0 {
-                return;
-            }
-
-            let opacity = caster.opacity.clamp(0.0, 1.0);
-
-            for &point in mesh.triangles.iter().flatten() {
-                let local = (point - pos) / light.radius;
-
-                frame.atlas_vertices.push([local.x, local.y, opacity]);
+                state.projected += usize::from(cache.visit(lamp, id, fp, opacity, mesh));
             }
         });
 
-        // No projected geometry means no atlas allocation.
-        if !blocked {
+        // No projected geometry means no tile is required.
+        if !cache.finish() {
             frame.points.push(lamp.instance);
 
             return false;
         }
 
-        // A light that needs a shadow map must never
-        // silently illuminate through walls.
-        if remaining == 0 {
-            dropped += 1;
-
-            return false;
-        }
-
         remaining -= 1;
-
-        lamp.vertices = start..frame.atlas_vertices.len();
 
         true
     });
@@ -263,19 +253,12 @@ pub(crate) fn extract(
 
                     visible.push(Candidate {
                         id,
-
                         priority: priority.map_or(0, |p| p.0),
-
                         light: *light,
-
                         pos,
-
                         instance,
-
-                        vertices: 0..0,
-
+                        cursor: None,
                         desired: settings.desired(diameter * light.radius, previous),
-
                         side: settings.min_tile,
                     });
                 }
