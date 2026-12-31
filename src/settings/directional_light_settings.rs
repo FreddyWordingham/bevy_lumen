@@ -12,7 +12,8 @@ use crate::{
 pub struct DirectionalLightSettings {
     /// Direction towards the light halfway through daylight, counterclockwise from +X.
     pub noon_azimuth: f32,
-    /// Signed rotation of up to one turn from sunrise to sunset. Negative reverses the path.
+    /// Signed rotation of up to one turn from sunrise to sunset.
+    /// Negative reverses the path.
     /// Zero fixes the azimuth while the elevation still changes.
     pub azimuth_sweep: f32,
     /// Zero follows a cosine arc. Larger values concentrate rotation around noon.
