@@ -90,13 +90,14 @@ impl Receivers<'_, '_> {
     #[allow(clippy::too_many_arguments)]
     fn lighting(
         &self,
-        b: &mut ReceiverBatch,
+        batch: &mut ReceiverBatch,
         index: &ShadowIndex,
         sky: &Lighting,
         owner: Entity,
         area: Rect,
         mode: ShadowReceiver,
         height: f32,
+        highest_lamp: f32,
     ) {
         let shadows = sky.static_shadows && mode != ShadowReceiver::NoShadows;
 
@@ -120,12 +121,18 @@ impl Receivers<'_, '_> {
                 shadows: shadows && cap > 0.0,
             };
 
-            self.source(b, index, owner, region, source, sky.dynamic_shadows);
+            self.source(batch, index, owner, region, source, sky.dynamic_shadows);
+        }
+
+        // A top face cannot receive light from any lower emitter.
+        // Keep sunlight above this early return.
+        if matches!(mode, ShadowReceiver::Top { .. }) && highest_lamp < height {
+            return;
         }
 
         // Accepted point lights.
-        for i in 0..b.lamps.len() {
-            let mut lamp = b.lamps[i];
+        for i in 0..batch.lamps.len() {
+            let mut lamp = batch.lamps[i];
 
             let pos = lamp.xyz.xy();
 
@@ -143,7 +150,7 @@ impl Receivers<'_, '_> {
 
             lamp.shadows &= shadows;
 
-            self.source(b, index, owner, area.union_point(pos), lamp, sky.dynamic_shadows);
+            self.source(batch, index, owner, area.union_point(pos), lamp, sky.dynamic_shadows);
         }
     }
 
@@ -182,7 +189,7 @@ impl Receivers<'_, '_> {
     #[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
     pub(crate) fn prepare(
         &self,
-        b: &mut ReceiverBatch,
+        batch: &mut ReceiverBatch,
         clip: Affine2,
         bounds: Rect,
         layers: &RenderLayers,
@@ -190,7 +197,7 @@ impl Receivers<'_, '_> {
         index: &ShadowIndex,
         roofs: &RoofIndex,
     ) {
-        if !b.enabled {
+        if !batch.enabled {
             return;
         }
 
@@ -200,15 +207,17 @@ impl Receivers<'_, '_> {
                 && layers.intersects(mask.unwrap_or_default())
                 && matches!(sprite.image_mode, SpriteImageMode::Auto)
             {
-                b.order.push((transform.translation().z, id));
+                batch.order.push((transform.translation().z, id));
             }
         }
 
-        // Draw lower sprites first.
-        b.order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        let highest_lamp = batch.lamps.iter().map(|lamp| lamp.xyz.z).fold(f32::NEG_INFINITY, f32::max);
 
-        for i in 0..b.order.len() {
-            let (id, sprite, anchor, transform, _, receiver, emission, offset, _) = self.sprites.get(b.order[i].1).unwrap();
+        // Draw lower sprites first.
+        batch.order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+
+        for i in 0..batch.order.len() {
+            let (id, sprite, anchor, transform, _, receiver, emission, offset, _) = self.sprites.get(batch.order[i].1).unwrap();
 
             // Emission takes precedence over receiver lighting.
             let mode = if emission.is_some() {
@@ -267,14 +276,14 @@ impl Receivers<'_, '_> {
                 continue;
             }
 
-            let first = b.rays.len();
+            let first = batch.rays.len();
 
             let tint = sprite.color.to_linear();
 
             // A negative strength identifies an ordinary receiver.
             let strength = emission.copied().map_or_else(
                 || {
-                    self.lighting(b, index, sky, self.owner(id), area, mode, height);
+                    self.lighting(batch, index, sky, self.owner(id), area, mode, height, highest_lamp);
                     -1.0
                 },
                 Emissive::strength,
@@ -288,9 +297,9 @@ impl Receivers<'_, '_> {
                 SpriteAlphaMode::Mask(threshold) => threshold.clamp(0.0, 1.0),
             };
 
-            b.images.push(sprite.image.id());
+            batch.images.push(sprite.image.id());
 
-            b.quads.push([
+            batch.quads.push([
                 // Clip-space centre and horizontal axis.
                 clip_centre.x,
                 clip_centre.y,
@@ -313,7 +322,7 @@ impl Receivers<'_, '_> {
                 span.y,
                 // Lighting records, height and tint alpha.
                 first as f32,
-                b.rays.len() as f32,
+                batch.rays.len() as f32,
                 height,
                 sprite.color.alpha(),
                 // Zero selects pixel coverage. Anchors store 1 + world-space coverage.
