@@ -168,8 +168,12 @@ impl IlluminationGrid {
     ///
     /// Returns the same errors as [`Self::set_daylight`].
     pub fn set_lighting(&mut self, sky: &Lighting, height: f32) -> Result<(), LightGridError> {
+        let sun = sky.directional_light;
+
+        let direct = if sun.elevation > 0.0 { sun.radiance } else { Vec3::ZERO };
+
         self.set_daylight(
-            luminance(sky.outdoor_ambient + sky.directional_light.radiance),
+            luminance(sky.outdoor_ambient + direct),
             luminance(sky.outdoor_ambient),
             luminance(sky.indoor_ambient),
             sky.grid_sun_ray(height),

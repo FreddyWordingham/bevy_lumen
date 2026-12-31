@@ -13,12 +13,12 @@ mod types;
 mod utils;
 
 pub use components::{
-    Emissive, GridLight, GridLightOffset, LightAnchor, LumenCamera, PointLight, ShadowAtlasSettings, ShadowCaster, ShadowOwner,
-    ShadowPriority, ShadowReceiver,
+    Emissive, GridLight, GridLightOffset, LightAnchor, LumenCamera, PointLight, Roof, ShadowAtlasSettings, ShadowCaster,
+    ShadowOwner, ShadowPriority, ShadowReceiver,
 };
 pub use errors::LightGridError;
 pub use plugin::LumenPlugin;
-pub use resources::{IlluminationGrid, Lighting, LightingSettings, ShadowIndex};
+pub use resources::{IlluminationGrid, Lighting, LightingSettings, RoofIndex, ShadowIndex};
 pub use sets::{LumenFixedUpdateSet, LumenPostUpdateSet};
 pub use settings::{AmbientLightSettings, DayCycleSettings, DirectionalLightSettings, PointLightSettings};
 pub use types::{CellLight, DirectionalLight, LightGridStats, OccluderShape, ShadowFootprint, ShadowMesh, ShadowMobility};
@@ -28,8 +28,8 @@ pub mod prelude {
     pub use crate::{
         AmbientLightSettings, CellLight, DayCycleSettings, DirectionalLight, DirectionalLightSettings, Emissive, GridLight,
         GridLightOffset, IlluminationGrid, LightAnchor, LightGridError, LightGridStats, Lighting, LightingSettings,
-        LumenCamera, LumenFixedUpdateSet, LumenPlugin, LumenPostUpdateSet, OccluderShape, PointLight, PointLightSettings,
-        ShadowAtlasSettings, ShadowCaster, ShadowFootprint, ShadowIndex, ShadowMesh, ShadowMobility, ShadowOwner,
-        ShadowPriority, ShadowReceiver,
+        LumenCamera, LumenFixedUpdateSet, LumenPlugin, LumenPostUpdateSet, OccluderShape, PointLight, PointLightSettings, Roof,
+        RoofIndex, ShadowAtlasSettings, ShadowCaster, ShadowIndex, ShadowMesh, ShadowMobility, ShadowOwner, ShadowPriority,
+        ShadowReceiver,
     };
 }

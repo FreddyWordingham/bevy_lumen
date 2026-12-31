@@ -49,11 +49,10 @@ impl ShadowCaster {
 
     /// Project local XY into world XY.
     ///
-    /// Returns `None` for invalid heights, non-finite coordinates and collapsed outlines.
+    /// Returns `None` for invalid heights, non-finite
+    /// coordinates and collapsed outlines.
     #[must_use]
     pub fn footprint(&self, transform: &GlobalTransform) -> Option<ShadowFootprint> {
-        use OccluderShape::{Circle, Ellipse, Polygon, Rect};
-
         if !self.base_height.is_finite()
             || !self.top_height.is_finite()
             || self.base_height < 0.0
@@ -62,34 +61,8 @@ impl ShadowCaster {
             return None;
         }
 
-        let mut points = match &self.shape {
-            Rect(size) if size.min_element() > 0.0 => {
-                let h = *size * 0.5;
-
-                vec![-h, vec2(h.x, -h.y), h, vec2(-h.x, h.y)]
-            }
-
-            Circle(r) if *r > 0.0 => ellipse(Vec2::splat(2.0 * r)),
-
-            Ellipse(size) if size.min_element() > 0.0 => ellipse(*size),
-
-            Polygon(vertices) if vertices.len() >= 3 => vertices.clone(),
-
-            _ => return None,
-        };
-
-        for p in &mut points {
-            *p = transform.transform_point(p.extend(0.0)).truncate();
-
-            if !p.is_finite() {
-                return None;
-            }
-        }
-
-        let points = hull(points);
-
-        (points.len() >= 3).then_some(ShadowFootprint {
-            points,
+        Some(ShadowFootprint {
+            points: self.shape.world_outline(transform)?,
             base: self.base_height,
             top: self.top_height,
         })

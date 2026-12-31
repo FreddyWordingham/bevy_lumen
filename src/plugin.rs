@@ -1,9 +1,9 @@
 use bevy::prelude::*;
 
 use crate::{
-    resources::{IlluminationGrid, Lighting, LightingSettings, ShadowIndex},
+    resources::{IlluminationGrid, Lighting, LightingSettings, RoofIndex, ShadowIndex},
     sets::{LumenFixedUpdateSet, LumenPostUpdateSet},
-    systems::{sync_grid_lights, sync_shadow_casters},
+    systems::{sync_grid_lights, sync_roofs, sync_shadow_casters},
     utils::install_renderer,
 };
 
@@ -15,16 +15,18 @@ impl Plugin for LumenPlugin {
 
         if !app.world().contains_resource::<Lighting>() {
             let settings = app.world().resource::<LightingSettings>();
-
             let lighting = Lighting::at_time(0.5, settings);
-
             app.insert_resource(lighting);
         }
 
         // Visual shadow geometry.
         app.init_resource::<ShadowIndex>()
+            .init_resource::<RoofIndex>()
             .configure_sets(PostUpdate, LumenPostUpdateSet::SyncCasters.after(TransformSystems::Propagate))
-            .add_systems(PostUpdate, sync_shadow_casters.in_set(LumenPostUpdateSet::SyncCasters));
+            .add_systems(
+                PostUpdate,
+                (sync_shadow_casters, sync_roofs).in_set(LumenPostUpdateSet::SyncCasters),
+            );
 
         install_renderer(app);
 
