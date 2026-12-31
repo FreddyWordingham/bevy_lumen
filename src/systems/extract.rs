@@ -2,7 +2,7 @@ use bevy::{camera::visibility::RenderLayers, math::Affine2, prelude::*, render::
 
 use crate::{
     components::{LumenCamera, PointLight, ShadowAtlasSettings, ShadowCaster, ShadowPriority},
-    resources::{Frames, Lighting, ShadowIndex},
+    resources::{Frames, Lighting, RoofIndex, ShadowIndex},
     systems::Receivers,
     types::{Candidate, Frame, ShadowMesh},
     utils::atlas,
@@ -188,6 +188,7 @@ pub(crate) fn extract(
     cameras: Extract<Query<CameraData, With<Camera2d>>>,
     sky: Extract<Res<Lighting>>,
     index: Extract<Res<ShadowIndex>>,
+    roofs: Extract<Res<RoofIndex>>,
     casters: Extract<Query<&ShadowCaster>>,
     lights: Extract<Query<LightData>>,
     receivers: Extract<Receivers>,
@@ -219,6 +220,7 @@ pub(crate) fn extract(
 
         let frame = frames.0.entry(id).or_default();
 
+        frame.roofs.clear();
         frame.vertices.clear();
         frame.atlas_vertices.clear();
         frame.params.clear();
@@ -231,6 +233,23 @@ pub(crate) fn extract(
         frame.params.push(ambient.to_array());
 
         frame.params.push(direct.extend(0.0).to_array());
+        frame.params.push(sky.indoor_ambient.extend(0.0).to_array());
+
+        // Roof coverage also applies at night and with cast shadows disabled.
+        if !options.show_mask {
+            roofs.visit(bounds, |v, coverage| {
+                let a = clip.transform_point2(v[0]);
+                for edge in v[1..].windows(2) {
+                    let b = clip.transform_point2(edge[0]);
+                    let c = clip.transform_point2(edge[1]);
+                    if a.is_finite() && b.is_finite() && c.is_finite() {
+                        for p in [a, b, c] {
+                            frame.roofs.push([p.x, p.y, coverage]);
+                        }
+                    }
+                }
+            });
+        }
 
         // ------------------------------------------------
         // Point lights
@@ -271,7 +290,15 @@ pub(crate) fn extract(
 
         pack_lights(&mut visible, frame, &sky, &index, &casters, &mut scratch, settings);
 
-        receivers.prepare(&mut frame.receivers, clip, bounds, layers.unwrap_or_default(), &sky, &index);
+        receivers.prepare(
+            &mut frame.receivers,
+            clip,
+            bounds,
+            layers.unwrap_or_default(),
+            &sky,
+            &index,
+            &roofs,
+        );
 
         // ------------------------------------------------
         // Directional shadows

@@ -60,7 +60,7 @@ fn hits(p: vec3f, d: vec3f, block: vec4f) -> bool {
     return true;
 }
 
-fn irradiance(p: vec3f, limits: vec2u) -> vec3f {
+fn irradiance(p: vec3f, limits: vec2u, roof: f32) -> vec3f {
     var result = vec3f(0.0);
 
     var i = limits.x;
@@ -88,6 +88,13 @@ fn irradiance(p: vec3f, limits: vec2u) -> vec3f {
 
             // Match Stage 6A's attenuation curve.
             weight = (1.0 - q) * (1.0 - q) / (1.0 + 3.2 * q);
+        } else {
+            // Only the sun has a zero radius.
+            if roof >= 1.0 {
+                i = end;
+                continue;
+            }
+            weight = 1.0 - roof;
         }
 
         var opacity = 0.0;
@@ -111,7 +118,7 @@ fn irradiance(p: vec3f, limits: vec2u) -> vec3f {
         i = end;
     }
 
-    return result;
+    return ambient_light(roof) + result;
 }
 
 struct ReceiverVertex {
@@ -165,7 +172,7 @@ fn receiver_vertex(
     var fixed_light = vec3f(0.0);
 
     if flags.y > 0.0 {
-        fixed_light = irradiance(p, limits);
+        fixed_light = irradiance(p, limits, flags.y - 1.0);
     }
 
     return ReceiverVertex(
@@ -198,49 +205,28 @@ fn coverage(alpha: f32, options: vec3f) -> f32 {
     return clamp(a, 0.0, 1.0);
 }
 
-fn direct_light(v: ReceiverVertex) -> vec3f {
-    if v.options.z > 0.0 {
-        return v.fixed_light;
-    }
-
-    return irradiance(v.world, v.limits);
-}
-
-@fragment
-fn receiver_fragment(v: ReceiverVertex) -> @location(0) vec4f {
-    let texel = textureSample(artwork, artwork_sampler, v.uv);
-
-    let a = coverage(texel.a, v.options);
-
-    if a <= 0.0 {
-        discard;
-    }
-
-    return vec4f(direct_light(v), a);
-}
-
 @fragment
 fn mixed_fragment(v: ReceiverVertex) -> @location(0) vec4f {
     let texel = textureSample(artwork, artwork_sampler, v.uv);
-
     let a = coverage(texel.a, v.options);
-
     if a <= 0.0 {
         discard;
     }
 
+    let pixel = vec2i(v.position.xy);
+    let local = textureLoad(points, pixel, 0);
     var desired = vec3f(v.material.w);
 
-    // Negative emission identifies a normal receiver.
     if v.material.w < 0.0 {
-        desired = sun.ambient.rgb + direct_light(v);
+        if v.options.z > 0.0 {
+            desired = v.fixed_light;
+        } else {
+            desired = irradiance(v.world, v.limits, local.a);
+        }
     }
 
+    // Always correct against the background at this pixel, even for anchored sprites.
     let albedo = texel.rgb * v.material.rgb;
-
-    let ground = ground_light(vec2i(v.position.xy));
-
-    let delta = albedo * (desired - ground);
-
+    let delta = albedo * (desired - ground_light(pixel, local));
     return vec4f(delta, a);
 }

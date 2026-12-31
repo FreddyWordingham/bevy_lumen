@@ -8,7 +8,7 @@ use bevy::{
 
 use crate::{
     components::{Emissive, LightAnchor, ShadowCaster, ShadowOwner, ShadowReceiver},
-    resources::{Lighting, ShadowIndex},
+    resources::{Lighting, RoofIndex, ShadowIndex},
     types::{ReceiverBatch, ShadowMobility, Source},
 };
 
@@ -179,7 +179,7 @@ impl Receivers<'_, '_> {
         (size.is_finite() && size.min_element() > 0.0 && uv.is_finite() && span.is_finite()).then_some((size, uv, span))
     }
 
-    #[allow(clippy::cast_precision_loss)]
+    #[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
     pub(crate) fn prepare(
         &self,
         b: &mut ReceiverBatch,
@@ -188,6 +188,7 @@ impl Receivers<'_, '_> {
         layers: &RenderLayers,
         sky: &Lighting,
         index: &ShadowIndex,
+        roofs: &RoofIndex,
     ) {
         if !b.enabled {
             return;
@@ -271,15 +272,13 @@ impl Receivers<'_, '_> {
             let tint = sprite.color.to_linear();
 
             // A negative strength identifies an ordinary receiver.
-            let strength = if let Some(emission) = emission {
-                b.has_emissive = true;
-
-                emission.strength()
-            } else {
-                self.lighting(b, index, sky, self.owner(id), area, mode, height);
-
-                -1.0
-            };
+            let strength = emission.copied().map_or_else(
+                || {
+                    self.lighting(b, index, sky, self.owner(id), area, mode, height);
+                    -1.0
+                },
+                Emissive::strength,
+            );
 
             let cutoff = match sprite.alpha_mode {
                 SpriteAlphaMode::Blend => -1.0,
@@ -317,9 +316,13 @@ impl Receivers<'_, '_> {
                 b.rays.len() as f32,
                 height,
                 sprite.color.alpha(),
-                // Alpha mode and anchored flag.
+                // Zero selects pixel coverage. Anchors store 1 + world-space coverage.
                 cutoff,
-                f32::from(mode == ShadowReceiver::Anchored),
+                if mode == ShadowReceiver::Anchored {
+                    1.0 + roofs.coverage_at(sample)
+                } else {
+                    0.0
+                },
                 // Linear tint and emission strength.
                 tint.red,
                 tint.green,

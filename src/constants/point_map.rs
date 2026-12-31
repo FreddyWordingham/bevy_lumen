@@ -1,4 +1,5 @@
 use bevy::render::render_resource::TextureFormat;
 
-/// Linear RGB can exceed 1.0 when lights overlap.
+/// RGB accumulates linear point lighting.
+/// Alpha holds the greatest roof coverage.
 pub(crate) const POINT_MAP: TextureFormat = TextureFormat::Rgba16Float;

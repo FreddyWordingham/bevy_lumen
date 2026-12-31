@@ -48,7 +48,7 @@ pub(crate) struct Pipelines {
     pub(crate) clear: RenderPipeline,
     pub(crate) mask: RenderPipeline,
     pub(crate) points: RenderPipeline,
-    pub(crate) receiver: Option<(RenderPipeline, BindGroupLayout)>,
+    pub(crate) roof: RenderPipeline,
     pub(crate) mixed: Option<(RenderPipeline, BindGroupLayout)>,
     pub(crate) corrected: RenderPipeline,
     pub(crate) corrected_layout: BindGroupLayout,
@@ -152,21 +152,20 @@ impl Pipelines {
 
         let points = build("point_vertex", "point_fragment", POINT_MAP, &instances, additive);
 
-        let surface = |fragment| {
-            supported.then(|| {
-                let alpha = Some(BlendState::ALPHA_BLENDING);
+        let roof = build(
+            "mask_vertex",
+            "roof_fragment",
+            POINT_MAP,
+            &vertices,
+            blend(BlendOperation::Max),
+        );
 
-                let pipeline = build("receiver_vertex", fragment, POINT_MAP, &[Some(QUAD)], alpha);
-
-                let layout = pipeline.get_bind_group_layout(0).into();
-
-                (pipeline, layout)
-            })
-        };
-
-        let receiver = surface("receiver_fragment");
-
-        let mixed = surface("mixed_fragment");
+        let mixed = supported.then(|| {
+            let alpha = Some(BlendState::ALPHA_BLENDING);
+            let pipeline = build("receiver_vertex", "mixed_fragment", POINT_MAP, &[Some(QUAD)], alpha);
+            let layout = pipeline.get_bind_group_layout(0).into();
+            (pipeline, layout)
+        });
 
         let corrected = build("fullscreen", "corrected", format, &[], None);
 
@@ -190,7 +189,7 @@ impl Pipelines {
             clear,
             mask,
             points,
-            receiver,
+            roof,
             mixed,
             corrected,
             corrected_layout,

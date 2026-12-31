@@ -9,6 +9,8 @@ use crate::types::{AtlasState, ReceiverBatch};
 pub(crate) struct Frame {
     /// Owner-aware receiving surfaces for this camera.
     pub(crate) receivers: ReceiverBatch,
+    /// Clip-space XY and coverage for each roof triangle vertex.
+    pub(crate) roofs: RawBufferVec<[f32; 3]>,
     /// Directional shadow triangles.
     pub(crate) vertices: RawBufferVec<[f32; 3]>,
     /// Point shadow triangles in atlas clip space.
@@ -31,6 +33,7 @@ impl Default for Frame {
     fn default() -> Self {
         Self {
             receivers: ReceiverBatch::default(),
+            roofs: RawBufferVec::new(BufferUsages::VERTEX),
             vertices: RawBufferVec::new(BufferUsages::VERTEX),
             atlas_vertices: RawBufferVec::new(BufferUsages::VERTEX),
             params: RawBufferVec::new(BufferUsages::UNIFORM),

@@ -29,7 +29,7 @@ pub mod prelude {
         AmbientLightSettings, CellLight, DayCycleSettings, DirectionalLight, DirectionalLightSettings, Emissive, GridLight,
         GridLightOffset, IlluminationGrid, LightAnchor, LightGridError, LightGridStats, Lighting, LightingSettings,
         LumenCamera, LumenFixedUpdateSet, LumenPlugin, LumenPostUpdateSet, OccluderShape, PointLight, PointLightSettings, Roof,
-        RoofIndex, ShadowAtlasSettings, ShadowCaster, ShadowIndex, ShadowMesh, ShadowMobility, ShadowOwner, ShadowPriority,
-        ShadowReceiver,
+        RoofIndex, ShadowAtlasSettings, ShadowCaster, ShadowFootprint, ShadowIndex, ShadowMesh, ShadowMobility, ShadowOwner,
+        ShadowPriority, ShadowReceiver,
     };
 }

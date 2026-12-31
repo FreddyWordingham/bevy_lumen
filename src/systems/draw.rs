@@ -169,6 +169,7 @@ pub(crate) fn draw(
     // Upload CPU buffers.
     // --------------------------------------------------------
 
+    frame.roofs.write_buffer(&device, &queue);
     frame.vertices.write_buffer(&device, &queue);
 
     frame.atlas_vertices.write_buffer(&device, &queue);
@@ -236,6 +237,7 @@ pub(crate) fn draw(
         (mask, &params, points),
         atlas,
         &frame.points,
+        &frame.roofs,
         &device,
         &images,
         p,

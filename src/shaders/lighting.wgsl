@@ -103,6 +103,7 @@ fn point_fragment(v: PointVertex) -> @location(0) vec4f {
 struct Sun {
     ambient: vec4f,
     direct: vec4f,
+    indoor: vec4f,
 }
 
 @group(0) @binding(0)
@@ -124,51 +125,42 @@ fn fullscreen(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
     return vec4f(corners[i], 0, 1);
 }
 
+// Roof triangles reuse mask_vertex, but write only to the alpha of the point map.
+@fragment
+fn roof_fragment(v: MaskVertex) -> @location(0) vec4f {
+    return vec4f(0.0, 0.0, 0.0, v.opacity);
+}
+
+fn ambient_light(roof: f32) -> vec3f {
+    return mix(sun.ambient.rgb, sun.indoor.rgb, roof);
+}
+
+fn ground_light(pixel: vec2i, local: vec4f) -> vec3f {
+    let blocked = textureLoad(mask, pixel, 0).r;
+    let sun_visibility = (1.0 - local.a) * (1.0 - blocked);
+    return ambient_light(local.a) + sun_visibility * sun.direct.rgb + local.rgb;
+}
+
 @fragment
 fn composite(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let pixel = vec2i(pos.xy);
-
-    let blocked = textureLoad(mask, pixel, 0).r;
-
     if sun.ambient.w > 0.5 {
-        return vec4f(vec3f(blocked), 1);
+        return vec4f(vec3f(textureLoad(mask, pixel, 0).r), 1.0);
     }
-
     let base = textureLoad(scene, pixel, 0);
-
     let local = textureLoad(points, pixel, 0);
-
-    let ground = (1.0 - local.a) * (1.0 - blocked);
-
-    let light = sun.ambient.rgb + ground * sun.direct.rgb + local.rgb;
-
-    return vec4f(base.rgb * light, base.a);
+    return vec4f(base.rgb * ground_light(pixel, local), base.a);
 }
-
-// ------------------------------------------------------------
-// Emissive and receiver colour correction
-// ------------------------------------------------------------
 
 @group(0) @binding(10)
 var correction: texture_2d<f32>;
 
-fn ground_light(pixel: vec2i) -> vec3f {
-    let blocked = textureLoad(mask, pixel, 0).r;
-
-    let lamps = textureLoad(points, pixel, 0).rgb;
-
-    return sun.ambient.rgb + (1.0 - blocked) * sun.direct.rgb + lamps;
-}
-
 @fragment
 fn corrected(@builtin(position) pos: vec4f) -> @location(0) vec4f {
     let pixel = vec2i(pos.xy);
-
     let base = textureLoad(scene, pixel, 0);
-
+    let local = textureLoad(points, pixel, 0);
     let delta = textureLoad(correction, pixel, 0).rgb;
-
-    let colour = base.rgb * ground_light(pixel) + delta;
-
+    let colour = base.rgb * ground_light(pixel, local) + delta;
     return vec4f(max(colour, vec3f(0.0)), base.a);
 }
