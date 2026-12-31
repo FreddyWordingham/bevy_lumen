@@ -1,11 +1,18 @@
 use bevy::{math::Affine2, prelude::*, render::Extract};
 
 use crate::{
-    components::{LumenCamera, PointLight, ShadowCaster},
-    constants::{MAX_OCCUPIED_SHADOWS_TILES, TEXELS_PER_ATLAS_AXIS, TEXELS_PER_TILE_AXIS, TILES_PER_ATLAS_AXIS},
+    components::{LumenCamera, PointLight, ShadowAtlasSettings, ShadowCaster, ShadowPriority},
     resources::{Frames, Lighting, ShadowIndex},
-    types::{Frame, ShadowMesh},
+    types::{Candidate, Frame, ShadowMesh},
+    utils::atlas,
 };
+
+type LightData = (
+    Entity,
+    &'static PointLight,
+    &'static GlobalTransform,
+    Option<&'static ShadowPriority>,
+);
 
 type CameraData = (
     Entity,
@@ -13,12 +20,13 @@ type CameraData = (
     &'static Projection,
     &'static GlobalTransform,
     &'static LumenCamera,
+    Option<&'static ShadowAtlasSettings>,
 );
 
 /// World-to-clip transformation and conservative
 /// visible world bounds.
 fn mapping(camera: &Camera, transform: &GlobalTransform) -> Option<(Affine2, Rect)> {
-    if !camera.is_active || camera.viewport.is_some() || camera.physical_target_size().is_none() {
+    if !camera.is_active || camera.viewport.is_some() {
         return None;
     }
 
@@ -89,111 +97,96 @@ fn point_instance(light: &PointLight, pos: Vec2, scale: f32, clip: Affine2, boun
     ])
 }
 
-/// Top-left texel and side length.
-///
-/// A zero side means fully visible.
-fn tile(slot: u16) -> Option<Vec3> {
-    (slot < MAX_OCCUPIED_SHADOWS_TILES).then(|| {
-        vec3(
-            f32::from(slot % TILES_PER_ATLAS_AXIS * TEXELS_PER_TILE_AXIS),
-            f32::from(slot / TILES_PER_ATLAS_AXIS * TEXELS_PER_TILE_AXIS),
-            f32::from(TEXELS_PER_TILE_AXIS),
-        )
-    })
-}
-
-/// Map light-local XY in [-1, 1] into atlas clip space.
-fn atlas_clip(local: Vec2, tile: Vec3) -> Vec2 {
-    let uv = (local * vec2(0.5, -0.5) + Vec2::splat(0.5)).clamp(Vec2::ZERO, Vec2::ONE);
-
-    let pixel = tile.xy() + uv * tile.z;
-
-    pixel / f32::from(TEXELS_PER_ATLAS_AXIS) * vec2(2.0, -2.0) + vec2(-1.0, 1.0)
-}
-
-/// A visible light awaiting atlas allocation.
-pub(crate) struct Candidate {
-    id: Entity,
-    light: PointLight,
-    pos: Vec2,
-    instance: [f32; 12],
-}
-
-/// Generate point shadow geometry and assign atlas tiles.
-///
-/// Only a light with projected triangles consumes a slot.
+/// Project once. Reserve atlas space only for lamps
+/// that produce triangles.
 fn pack_lights(
-    visible: &mut [Candidate],
+    visible: &mut Vec<Candidate>,
     frame: &mut Frame,
     sky: &Lighting,
     index: &ShadowIndex,
     casters: &Query<&ShadowCaster>,
     mesh: &mut ShadowMesh,
+    settings: ShadowAtlasSettings,
 ) {
-    // Stable ordering when the camera could exceed the available atlas capacity.
-    if visible.len() > usize::from(MAX_OCCUPIED_SHADOWS_TILES) {
-        visible.sort_unstable_by_key(|c| c.id);
-    }
+    // Higher priority first, then larger radius,
+    // then a deterministic entity tie-breaker.
+    visible.sort_unstable_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| b.light.radius.total_cmp(&a.light.radius))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 
-    let mut used = 0;
+    let mut remaining = settings.capacity();
 
-    for candidate in visible {
-        let light = &candidate.light;
+    let mut dropped = 0;
 
-        let pos = candidate.pos;
+    visible.retain_mut(|lamp| {
+        let light = &lamp.light;
 
-        let mut instance = candidate.instance;
+        let pos = lamp.pos;
 
-        if sky.static_shadows && light.shadows && light.height.is_finite() && light.height > 0.0 {
-            let slot = tile(used);
+        let start = frame.atlas_vertices.len();
 
-            let mut needs_tile = false;
+        let mut blocked = false;
 
-            index.visit_point(light, pos, sky.dynamic_shadows, |entity, fp| {
-                let Ok(caster) = casters.get(entity) else {
-                    return;
-                };
-
-                mesh.clear();
-
-                mesh.point(fp, light, pos);
-
-                if mesh.triangles.is_empty() {
-                    return;
-                }
-
-                needs_tile = true;
-
-                let Some(rect) = slot else {
-                    return;
-                };
-
-                let opacity = caster.opacity.clamp(0.0, 1.0);
-
-                for &point in mesh.triangles.iter().flatten() {
-                    let local = (point - pos) / light.radius;
-
-                    let p = atlas_clip(local, rect);
-
-                    frame.atlas_vertices.push([p.x, p.y, opacity]);
-                }
-            });
-
-            if needs_tile {
-                // A missing tile would allow light
-                // to leak through solid obstacles.
-                let Some(rect) = slot else {
-                    continue;
-                };
-
-                instance[9..].copy_from_slice(&rect.to_array());
-
-                used += 1;
+        index.visit_point(light, pos, sky.dynamic_shadows, |entity, fp| {
+            // Once we know this light requires a tile,
+            // avoid further projection if the atlas is full.
+            if blocked && remaining == 0 {
+                return;
             }
+
+            let Ok(caster) = casters.get(entity) else {
+                return;
+            };
+
+            mesh.clear();
+
+            mesh.point(fp, light, pos);
+
+            if mesh.triangles.is_empty() {
+                return;
+            }
+
+            blocked = true;
+
+            if remaining == 0 {
+                return;
+            }
+
+            let opacity = caster.opacity.clamp(0.0, 1.0);
+
+            for &point in mesh.triangles.iter().flatten() {
+                let local = (point - pos) / light.radius;
+
+                frame.atlas_vertices.push([local.x, local.y, opacity]);
+            }
+        });
+
+        // No projected geometry means no atlas allocation.
+        if !blocked {
+            frame.points.push(lamp.instance);
+
+            return false;
         }
 
-        frame.points.push(instance);
-    }
+        // A light that needs a shadow map must never
+        // silently illuminate through walls.
+        if remaining == 0 {
+            dropped += 1;
+
+            return false;
+        }
+
+        remaining -= 1;
+
+        lamp.vertices = start..frame.atlas_vertices.len();
+
+        true
+    });
+
+    atlas::allocate(visible, frame, settings, dropped);
 }
 
 /// Extract per-camera lighting and shadow geometry.
@@ -203,7 +196,7 @@ pub(crate) fn extract(
     sky: Extract<Res<Lighting>>,
     index: Extract<Res<ShadowIndex>>,
     casters: Extract<Query<&ShadowCaster>>,
-    lights: Extract<Query<(Entity, &PointLight, &GlobalTransform)>>,
+    lights: Extract<Query<LightData>>,
     mut frames: ResMut<Frames>,
     mut scratch: Local<ShadowMesh>,
     mut visible: Local<Vec<Candidate>>,
@@ -221,9 +214,12 @@ pub(crate) fn extract(
 
     let direct = if sun.elevation > 0.0 { sun.radiance } else { Vec3::ZERO };
 
-    for (id, camera, projection, transform, options) in &cameras {
-        let (Projection::Orthographic(_), Some((clip, bounds))) = (projection, mapping(camera, transform)) else {
+    for (id, camera, projection, transform, options, settings) in &cameras {
+        let (Projection::Orthographic(_), Some((clip, bounds)), Some(size)) =
+            (projection, mapping(camera, transform), camera.physical_target_size())
+        else {
             frames.0.remove(&id);
+
             continue;
         };
 
@@ -240,32 +236,57 @@ pub(crate) fn extract(
 
         frame.params.push(direct.extend(0.0).to_array());
 
-        // ----------------------------------------------------
+        // ------------------------------------------------
         // Point lights
-        // ----------------------------------------------------
+        // ------------------------------------------------
+
+        let settings = settings.copied().filter(|s| s.is_valid()).unwrap_or_default();
+
+        visible.clear();
 
         if !options.show_mask && sky.point_light_scale > 0.0 {
-            visible.clear();
+            let diameter = atlas::unit_diameter(clip, size);
 
-            for (id, light, transform) in &lights {
+            for (id, light, transform, priority) in &lights {
                 let pos = transform.translation().xy();
 
                 if let Some(instance) = point_instance(light, pos, sky.point_light_scale, clip, bounds) {
+                    // Explicitly unshadowed lights can be
+                    // submitted immediately.
+                    if !sky.static_shadows || !light.shadows || !light.height.is_finite() || light.height <= 0.0 {
+                        frame.points.push(instance);
+
+                        continue;
+                    }
+
+                    let previous = frame.atlas_state.previous.get(&id).copied();
+
                     visible.push(Candidate {
                         id,
+
+                        priority: priority.map_or(0, |p| p.0),
+
                         light: *light,
+
                         pos,
+
                         instance,
+
+                        vertices: 0..0,
+
+                        desired: settings.desired(diameter * light.radius, previous),
+
+                        side: settings.min_tile,
                     });
                 }
             }
-
-            pack_lights(&mut visible, frame, &sky, &index, &casters, &mut scratch);
         }
 
-        // ----------------------------------------------------
+        pack_lights(&mut visible, frame, &sky, &index, &casters, &mut scratch, settings);
+
+        // ------------------------------------------------
         // Directional shadows
-        // ----------------------------------------------------
+        // ------------------------------------------------
 
         if !sky.static_shadows || sun.elevation <= 0.0 {
             continue;
@@ -290,6 +311,3 @@ pub(crate) fn extract(
         });
     }
 }
-
-#[cfg(test)]
-mod point_tests;

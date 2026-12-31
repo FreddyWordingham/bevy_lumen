@@ -3,6 +3,8 @@ use bevy::{
     render::render_resource::{BufferUsages, RawBufferVec, TextureView},
 };
 
+use crate::types::AtlasState;
+
 /// Reusable CPU and GPU resources for one camera.
 pub(crate) struct Frame {
     /// Directional shadow triangles.
@@ -15,6 +17,8 @@ pub(crate) struct Frame {
     pub(crate) points: RawBufferVec<[f32; 12]>,
     /// Camera dimensions, sunlight mask and point light map.
     pub(crate) targets: Option<(UVec2, TextureView, TextureView)>,
+    /// Previous requested resolutions and allocation statistics.
+    pub(crate) atlas_state: AtlasState,
     /// Fixed resolution, independent of camera size.
     pub(crate) atlas: Option<TextureView>,
 }
@@ -27,6 +31,7 @@ impl Default for Frame {
             params: RawBufferVec::new(BufferUsages::UNIFORM),
             points: RawBufferVec::new(BufferUsages::VERTEX),
             targets: None,
+            atlas_state: AtlasState::default(),
             atlas: None,
         }
     }

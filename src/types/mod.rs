@@ -1,3 +1,7 @@
+#[cfg(feature = "render")]
+mod atlas_state;
+#[cfg(feature = "render")]
+mod candidate;
 mod cell_light;
 mod cycle_sample;
 mod directional_light;
@@ -11,6 +15,10 @@ mod shadow_footprint;
 mod shadow_mesh;
 mod shadow_mobility;
 
+#[cfg(feature = "render")]
+pub(crate) use atlas_state::AtlasState;
+#[cfg(feature = "render")]
+pub(crate) use candidate::Candidate;
 pub use cell_light::CellLight;
 pub(crate) use cycle_sample::CycleSample;
 pub use directional_light::DirectionalLight;

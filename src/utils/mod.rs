@@ -1,3 +1,5 @@
+#[cfg(feature = "render")]
+pub(crate) mod atlas;
 pub(crate) mod grid_ray;
 #[cfg(feature = "render")]
 mod install_renderer;
