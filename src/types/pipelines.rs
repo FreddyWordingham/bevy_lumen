@@ -13,13 +13,41 @@ use bevy::{
 
 use crate::constants::{MASK, POINT_MAP};
 
+const BASE: &str = include_str!("../shaders/lighting.wgsl");
+
+const WITH_RECEIVERS: &str = concat!(
+    include_str!("../shaders/lighting.wgsl"),
+    "\n",
+    include_str!("../shaders/receivers.wgsl"),
+);
+
+const fn attr(shader_location: u32, offset: u64, format: VertexFormat) -> VertexAttribute {
+    VertexAttribute {
+        format,
+        offset,
+        shader_location,
+    }
+}
+
+const QUAD: RawVertexBufferLayout<'static> = RawVertexBufferLayout {
+    array_stride: 88,
+    step_mode: VertexStepMode::Instance,
+    attributes: &[
+        attr(0, 0, VertexFormat::Float32x4),
+        attr(1, 16, VertexFormat::Float32x4),
+        attr(2, 32, VertexFormat::Float32x4),
+        attr(3, 48, VertexFormat::Float32x4),
+        attr(4, 64, VertexFormat::Float32x4),
+        attr(5, 80, VertexFormat::Float32x2),
+    ],
+};
+
 /// GPU pipelines shared by cameras using the same main texture format.
 pub(crate) struct Pipelines {
-    /// Replace existing mask values with supplied opacity.
     pub(crate) clear: RenderPipeline,
-    /// Combine overlapping shadows using maximum opacity.
     pub(crate) mask: RenderPipeline,
     pub(crate) points: RenderPipeline,
+    pub(crate) receiver: Option<(RenderPipeline, BindGroupLayout)>,
     pub(crate) composite: RenderPipeline,
     pub(crate) point_layout: BindGroupLayout,
     pub(crate) layout: BindGroupLayout,
@@ -28,10 +56,12 @@ pub(crate) struct Pipelines {
 
 impl Pipelines {
     pub(crate) fn new(device: &RenderDevice, format: TextureFormat) -> Self {
+        let supported = device.limits().max_storage_buffers_per_shader_stage >= 2;
+
         let shader = device.create_and_validate_shader_module(ShaderModuleDescriptor {
             label: Some("lumen lighting"),
 
-            source: ShaderSource::Wgsl(include_str!("../shaders/lighting.wgsl").into()),
+            source: ShaderSource::Wgsl(if supported { WITH_RECEIVERS } else { BASE }.into()),
         });
 
         let attr = |shader_location, offset, format| VertexAttribute {
@@ -128,6 +158,20 @@ impl Pipelines {
             blend(BlendOperation::Add),
         );
 
+        let receiver = supported.then(|| {
+            let pipeline = build(
+                "receiver_vertex",
+                "receiver_fragment",
+                POINT_MAP,
+                &[Some(QUAD)],
+                Some(BlendState::ALPHA_BLENDING),
+            );
+
+            let layout = pipeline.get_bind_group_layout(0).into();
+
+            (pipeline, layout)
+        });
+
         let composite = build("fullscreen", "composite", format, &[], None);
 
         let point_layout = points.get_bind_group_layout(0).into();
@@ -145,6 +189,7 @@ impl Pipelines {
             clear,
             mask,
             points,
+            receiver,
             composite,
             point_layout,
             layout,

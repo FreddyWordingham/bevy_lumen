@@ -136,9 +136,11 @@ fn composite(@builtin(position) pos: vec4f) -> @location(0) vec4f {
 
     let base = textureLoad(scene, pixel, 0);
 
-    let local = textureLoad(points, pixel, 0).rgb;
+    let local = textureLoad(points, pixel, 0);
 
-    let light = sun.ambient.rgb + (1.0 - blocked) * sun.direct.rgb + local;
+    let ground = (1.0 - local.a) * (1.0 - blocked);
+
+    let light = sun.ambient.rgb + ground * sun.direct.rgb + local.rgb;
 
     return vec4f(base.rgb * light, base.a);
 }

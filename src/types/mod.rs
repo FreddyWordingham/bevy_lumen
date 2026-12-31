@@ -13,9 +13,13 @@ mod light_grid_stats;
 mod occluder_shape;
 #[cfg(feature = "render")]
 mod pipelines;
+#[cfg(feature = "render")]
+mod receiver_batch;
 mod shadow_footprint;
 mod shadow_mesh;
 mod shadow_mobility;
+#[cfg(feature = "render")]
+mod source;
 
 #[cfg(feature = "render")]
 pub(crate) use atlas_state::AtlasState;
@@ -32,6 +36,10 @@ pub use light_grid_stats::LightGridStats;
 pub use occluder_shape::OccluderShape;
 #[cfg(feature = "render")]
 pub(crate) use pipelines::Pipelines;
+#[cfg(feature = "render")]
+pub(crate) use receiver_batch::ReceiverBatch;
 pub use shadow_footprint::ShadowFootprint;
 pub use shadow_mesh::ShadowMesh;
 pub use shadow_mobility::ShadowMobility;
+#[cfg(feature = "render")]
+pub(crate) use source::Source;

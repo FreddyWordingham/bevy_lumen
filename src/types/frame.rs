@@ -3,10 +3,12 @@ use bevy::{
     render::render_resource::{BufferUsages, RawBufferVec, TextureView},
 };
 
-use crate::types::AtlasState;
+use crate::types::{AtlasState, ReceiverBatch};
 
 /// Reusable CPU and GPU resources for one camera.
 pub(crate) struct Frame {
+    /// Owner-aware receiving surfaces for this camera.
+    pub(crate) receivers: ReceiverBatch,
     /// Directional shadow triangles.
     pub(crate) vertices: RawBufferVec<[f32; 3]>,
     /// Point shadow triangles in atlas clip space.
@@ -26,6 +28,7 @@ pub(crate) struct Frame {
 impl Default for Frame {
     fn default() -> Self {
         Self {
+            receivers: ReceiverBatch::default(),
             vertices: RawBufferVec::new(BufferUsages::VERTEX),
             atlas_vertices: RawBufferVec::new(BufferUsages::VERTEX),
             params: RawBufferVec::new(BufferUsages::UNIFORM),

@@ -1,8 +1,9 @@
-use bevy::{math::Affine2, prelude::*, render::Extract};
+use bevy::{camera::visibility::RenderLayers, math::Affine2, prelude::*, render::Extract};
 
 use crate::{
     components::{LumenCamera, PointLight, ShadowAtlasSettings, ShadowCaster, ShadowPriority},
     resources::{Frames, Lighting, ShadowIndex},
+    systems::receivers::Receivers,
     types::{Candidate, Frame, ShadowMesh},
     utils::atlas,
 };
@@ -21,6 +22,7 @@ type CameraData = (
     &'static GlobalTransform,
     &'static LumenCamera,
     Option<&'static ShadowAtlasSettings>,
+    Option<&'static RenderLayers>,
 );
 
 /// World-to-clip transformation and conservative
@@ -97,7 +99,6 @@ fn point_instance(light: &PointLight, pos: Vec2, scale: f32, clip: Affine2, boun
     ])
 }
 
-/// Project once. Reserve atlas space only for lamps that produce triangles.
 fn pack_lights(
     visible: &mut Vec<Candidate>,
     frame: &mut Frame,
@@ -107,7 +108,6 @@ fn pack_lights(
     mesh: &mut ShadowMesh,
     settings: ShadowAtlasSettings,
 ) {
-    // Preserve Stage 6C's admission priorities.
     visible.sort_unstable_by(|a, b| {
         b.priority
             .cmp(&a.priority)
@@ -124,8 +124,6 @@ fn pack_lights(
     state.projected = 0;
 
     visible.retain(|lamp| {
-        // Once full, only determine whether the light
-        // can safely skip shadows.
         if remaining == 0 {
             let mut blocked = false;
 
@@ -144,18 +142,18 @@ fn pack_lights(
             if blocked {
                 dropped += 1;
             } else {
+                frame.receivers.lamp(&lamp.light, lamp.pos, lamp.instance);
+
                 frame.points.push(lamp.instance);
             }
 
             return false;
         }
 
-        // Retrieve or create this light's cache.
         let cache = state.lights.entry(lamp.id).or_default();
 
         cache.begin(lamp);
 
-        // Find the light's current set of occluders.
         index.visit_point(&lamp.light, lamp.pos, sky.dynamic_shadows, |id, fp| {
             if let Ok(caster) = casters.get(id) {
                 let opacity = caster.opacity.clamp(0.0, 1.0);
@@ -164,8 +162,9 @@ fn pack_lights(
             }
         });
 
-        // No projected geometry means no tile is required.
         if !cache.finish() {
+            frame.receivers.lamp(&lamp.light, lamp.pos, lamp.instance);
+
             frame.points.push(lamp.instance);
 
             return false;
@@ -176,10 +175,14 @@ fn pack_lights(
         true
     });
 
+    // Include every admitted shadowed light.
+    for lamp in &*visible {
+        frame.receivers.lamp(&lamp.light, lamp.pos, lamp.instance);
+    }
+
     atlas::allocate(visible, frame, settings, dropped);
 }
 
-/// Extract per-camera lighting and shadow geometry.
 #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 pub(crate) fn extract(
     cameras: Extract<Query<CameraData, With<Camera2d>>>,
@@ -187,6 +190,7 @@ pub(crate) fn extract(
     index: Extract<Res<ShadowIndex>>,
     casters: Extract<Query<&ShadowCaster>>,
     lights: Extract<Query<LightData>>,
+    receivers: Extract<Receivers>,
     mut frames: ResMut<Frames>,
     mut scratch: Local<ShadowMesh>,
     mut visible: Local<Vec<Candidate>>,
@@ -204,7 +208,7 @@ pub(crate) fn extract(
 
     let direct = if sun.elevation > 0.0 { sun.radiance } else { Vec3::ZERO };
 
-    for (id, camera, projection, transform, options, settings) in &cameras {
+    for (id, camera, projection, transform, options, settings, layers) in &cameras {
         let (Projection::Orthographic(_), Some((clip, bounds)), Some(size)) =
             (projection, mapping(camera, transform), camera.physical_target_size())
         else {
@@ -219,6 +223,8 @@ pub(crate) fn extract(
         frame.atlas_vertices.clear();
         frame.params.clear();
         frame.points.clear();
+
+        frame.receivers.reset(!options.show_mask && !receivers.sprites.is_empty());
 
         let ambient = sky.outdoor_ambient.extend(f32::from(options.show_mask));
 
@@ -241,11 +247,9 @@ pub(crate) fn extract(
                 let pos = transform.translation().xy();
 
                 if let Some(instance) = point_instance(light, pos, sky.point_light_scale, clip, bounds) {
-                    // Explicitly unshadowed lights can be
-                    // submitted immediately.
                     if !sky.static_shadows || !light.shadows || !light.height.is_finite() || light.height <= 0.0 {
+                        frame.receivers.lamp(light, pos, instance);
                         frame.points.push(instance);
-
                         continue;
                     }
 
@@ -266,6 +270,8 @@ pub(crate) fn extract(
         }
 
         pack_lights(&mut visible, frame, &sky, &index, &casters, &mut scratch, settings);
+
+        receivers.prepare(&mut frame.receivers, clip, bounds, layers.unwrap_or_default(), &sky, &index);
 
         // ------------------------------------------------
         // Directional shadows

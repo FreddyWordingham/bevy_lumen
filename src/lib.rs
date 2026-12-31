@@ -14,7 +14,7 @@ mod utils;
 
 pub use components::{GridLight, GridLightOffset, PointLight, ShadowCaster};
 #[cfg(feature = "render")]
-pub use components::{LumenCamera, ShadowAtlasSettings, ShadowPriority};
+pub use components::{LightAnchor, LumenCamera, ShadowAtlasSettings, ShadowOwner, ShadowPriority, ShadowReceiver};
 pub use errors::LightGridError;
 pub use plugin::LumenPlugin;
 pub use resources::{IlluminationGrid, Lighting, LightingSettings, ShadowIndex};
@@ -31,5 +31,5 @@ pub mod prelude {
         ShadowIndex, ShadowMesh, ShadowMobility,
     };
     #[cfg(feature = "render")]
-    pub use crate::{LumenCamera, ShadowAtlasSettings, ShadowPriority};
+    pub use crate::{LightAnchor, LumenCamera, ShadowAtlasSettings, ShadowOwner, ShadowPriority, ShadowReceiver};
 }

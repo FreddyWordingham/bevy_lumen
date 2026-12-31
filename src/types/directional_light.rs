@@ -14,7 +14,7 @@ pub struct DirectionalLight {
 
 impl DirectionalLight {
     // Keep the projection and the shader's visibility segment on the same side of the tangent's singularity at the zenith.
-    fn slope(self) -> f32 {
+    pub(crate) fn slope(self) -> f32 {
         self.elevation.min(FRAC_PI_2 - 1.0e-6).tan()
     }
 

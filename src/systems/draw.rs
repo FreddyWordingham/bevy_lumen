@@ -3,12 +3,14 @@ use std::collections::HashMap;
 use bevy::{
     prelude::*,
     render::{
+        render_asset::RenderAssets,
         render_resource::{
             BindGroupEntries, CommandEncoder, Extent3d, LoadOp, Operations, RawBufferVec, RenderPassColorAttachment,
             RenderPassDescriptor, StoreOp, TextureDescriptor, TextureDimension, TextureFormat, TextureUsages, TextureView,
         },
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
         sync_world::MainEntity,
+        texture::GpuImage,
         view::{ResolvedCompositingSpace, ViewTarget},
     },
 };
@@ -101,12 +103,13 @@ fn render_mask(
 }
 
 /// Render shadow masks, point lights and final illumination.
-#[allow(clippy::needless_pass_by_value)]
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 pub(crate) fn draw(
     view: ViewQuery<(&MainEntity, &ViewTarget, Option<&ResolvedCompositingSpace>)>,
     mut frames: ResMut<Frames>,
     device: Res<RenderDevice>,
     queue: Res<RenderQueue>,
+    images: Res<RenderAssets<GpuImage>>,
     mut context: RenderContext,
     mut pipelines: Local<HashMap<TextureFormat, Pipelines>>,
 ) {
@@ -165,15 +168,16 @@ pub(crate) fn draw(
     // --------------------------------------------------------
 
     frame.vertices.write_buffer(&device, &queue);
+
     frame.atlas_vertices.write_buffer(&device, &queue);
+
     frame.points.write_buffer(&device, &queue);
+
     frame.params.write_buffer(&device, &queue);
 
-    let Some(params) = frame.params.binding() else {
-        return;
-    };
+    frame.receivers.upload(&device, &queue);
 
-    let Ok(instances) = u32::try_from(frame.points.len()) else {
+    let Some(params) = frame.params.binding() else {
         return;
     };
 
@@ -210,31 +214,12 @@ pub(crate) fn draw(
     }
 
     // --------------------------------------------------------
-    // Pass 3. Accumulate point light contributions.
+    // Pass 3. Accumulate point lights and receiving surfaces.
     // --------------------------------------------------------
 
-    {
-        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-            label: Some("lumen point lights"),
-            color_attachments: &[Some(attachment(points))],
-            ..default()
-        });
-
-        if instances > 0
-            && let Some(buffer) = frame.points.buffer()
-        {
-            let group = device.create_bind_group(
-                "lumen atlas",
-                &p.point_layout,
-                &BindGroupEntries::with_indices(((4, atlas), (5, &p.sampler))),
-            );
-
-            pass.set_pipeline(&p.points);
-            pass.set_bind_group(0, &group, &[]);
-            pass.set_vertex_buffer(0, *buffer.slice(..));
-            pass.draw(0..6, 0..instances);
-        }
-    }
+    frame
+        .receivers
+        .accumulate(encoder, attachment(points), atlas, &frame.points, &device, &images, p);
 
     // --------------------------------------------------------
     // Pass 4. Apply illumination to the scene.
