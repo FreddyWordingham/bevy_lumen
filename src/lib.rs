@@ -11,19 +11,19 @@ mod systems;
 mod types;
 mod utils;
 
-pub use components::{GridLight, GridLightOffset, PointLight};
+pub use components::{GridLight, GridLightOffset, PointLight, ShadowCaster};
 pub use errors::LightGridError;
 pub use plugin::LumenPlugin;
 pub use resources::{IlluminationGrid, Lighting, LightingSettings};
 pub use sets::LumenFixedUpdateSet;
 pub use settings::{AmbientLightSettings, DayCycleSettings, DirectionalLightSettings, PointLightSettings};
-pub use types::{CellLight, DirectionalLight, LightGridStats};
+pub use types::{CellLight, DirectionalLight, LightGridStats, OccluderShape, ShadowFootprint, ShadowMesh, ShadowMobility};
 
 /// Common imports for the lighting plugin and its settings.
 pub mod prelude {
     pub use crate::{
         AmbientLightSettings, CellLight, DayCycleSettings, DirectionalLight, DirectionalLightSettings, GridLight,
         GridLightOffset, IlluminationGrid, LightGridError, LightGridStats, Lighting, LightingSettings, LumenFixedUpdateSet,
-        LumenPlugin, PointLight, PointLightSettings,
+        LumenPlugin, OccluderShape, PointLight, PointLightSettings, ShadowCaster, ShadowFootprint, ShadowMesh, ShadowMobility,
     };
 }

@@ -3,6 +3,19 @@ name = "bevy_lumen"
 version = "0.0.0"
 edition = "2024"
 
+[features]
+visualizer = [
+    "bevy/async_executor",
+    "bevy/bevy_gizmos_render",
+    "bevy/bevy_sprite_render",
+    "bevy/bevy_ui_render",
+    "bevy/bevy_winit",
+    "bevy/default_font",
+    "bevy/multi_threaded",
+    "bevy/png",
+    "bevy/x11",
+]
+
 [dependencies]
 bevy = { version = "0.20", default-features = false, features = [
     "std",
@@ -27,3 +40,7 @@ style = { level = "warn", priority = -1 }
 suspicious = { level = "deny", priority = -1 }
 multiple_crate_versions = "allow"
 redundant_pub_crate = "allow"
+
+[[example]]
+name = "shadows"
+required-features = ["visualizer"]
