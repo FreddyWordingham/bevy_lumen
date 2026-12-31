@@ -3,7 +3,7 @@ use bevy::{camera::visibility::RenderLayers, math::Affine2, prelude::*, render::
 use crate::{
     components::{LumenCamera, PointLight, ShadowAtlasSettings, ShadowCaster, ShadowPriority},
     resources::{Frames, Lighting, ShadowIndex},
-    systems::receivers::Receivers,
+    systems::Receivers,
     types::{Candidate, Frame, ShadowMesh},
     utils::atlas,
 };

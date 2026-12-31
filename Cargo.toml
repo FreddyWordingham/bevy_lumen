@@ -4,9 +4,7 @@ version = "0.0.0"
 edition = "2024"
 
 [features]
-render = ["bevy/bevy_sprite_render"]
 visualizer = [
-    "render",
     "bevy/async_executor",
     "bevy/bevy_gizmos_render",
     "bevy/bevy_ui_render",
@@ -22,6 +20,7 @@ bevy = { version = "0.20", default-features = false, features = [
     "std",
     "bevy_color",
     "bevy_log",
+    "bevy_sprite_render",
 ] }
 
 [lints.rust]
@@ -68,4 +67,8 @@ required-features = ["visualizer"]
 
 [[example]]
 name = "receivers"
+required-features = ["visualizer"]
+
+[[example]]
+name = "emissive"
 required-features = ["visualizer"]

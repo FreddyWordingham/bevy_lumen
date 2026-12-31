@@ -4,8 +4,8 @@ use bevy::{
     render::{
         render_asset::RenderAssets,
         render_resource::{
-            BindGroupEntries, BufferUsages, CommandEncoder, RawBufferVec, RenderPassColorAttachment, RenderPassDescriptor,
-            TextureView,
+            BindGroupEntries, BindingResource, BufferUsages, CommandEncoder, RawBufferVec, RenderPassColorAttachment,
+            RenderPassDescriptor, TextureView,
         },
         renderer::{RenderDevice, RenderQueue},
         texture::GpuImage,
@@ -19,11 +19,12 @@ use crate::{
 
 pub(crate) struct ReceiverBatch {
     pub(crate) enabled: bool,
+    pub(crate) has_emissive: bool,
     pub(crate) lamps: Vec<Source>,
     pub(crate) order: Vec<(f32, Entity)>,
     pub(crate) images: Vec<AssetId<Image>>,
     pub(crate) starts: EntityHashMap<usize>,
-    pub(crate) quads: RawBufferVec<[f32; 22]>,
+    pub(crate) quads: RawBufferVec<[f32; 26]>,
     pub(crate) rays: RawBufferVec<[f32; 4]>,
     pub(crate) planes: RawBufferVec<[f32; 4]>,
 }
@@ -32,6 +33,7 @@ impl Default for ReceiverBatch {
     fn default() -> Self {
         Self {
             enabled: false,
+            has_emissive: false,
             lamps: Vec::new(),
             order: Vec::new(),
             images: Vec::new(),
@@ -46,6 +48,7 @@ impl Default for ReceiverBatch {
 impl ReceiverBatch {
     pub(crate) fn reset(&mut self, enabled: bool) {
         self.enabled = enabled;
+        self.has_emissive = false;
 
         self.lamps.clear();
         self.order.clear();
@@ -101,11 +104,21 @@ impl ReceiverBatch {
     pub(crate) fn accumulate(
         &self,
         encoder: &mut CommandEncoder,
+
         output: RenderPassColorAttachment<'_>,
+
+        correction: Option<RenderPassColorAttachment<'_>>,
+
+        ground: (&TextureView, &BindingResource<'_>, &TextureView),
+
         atlas: &TextureView,
+
         lights: &RawBufferVec<[f32; 12]>,
+
         device: &RenderDevice,
+
         gpu: &RenderAssets<GpuImage>,
+
         p: &Pipelines,
     ) {
         let Ok(instances) = u32::try_from(lights.len()) else {
@@ -139,12 +152,26 @@ impl ReceiverBatch {
             pass.draw(0..6, 0..instances);
         }
 
-        // Stage 7 receiver lighting.
         if self.images.is_empty() {
             return;
         }
 
-        let Some((pipeline, layout)) = &p.receiver else {
+        let mixed = correction.is_some();
+
+        // Finish writing the point map before sampling it.
+        if let Some(output) = correction {
+            drop(pass);
+
+            pass = encoder.begin_render_pass(&RenderPassDescriptor {
+                label: Some("lumen sprite corrections"),
+
+                color_attachments: &[Some(output)],
+
+                ..default()
+            });
+        }
+
+        let Some((pipeline, layout)) = (if mixed { &p.mixed } else { &p.receiver }) else {
             return;
         };
 
@@ -154,21 +181,43 @@ impl ReceiverBatch {
 
         let mut start = 0;
 
-        // Batch consecutive sprites sharing an image while preserving their compositing order.
+        // Preserve sprite ordering while batching consecutive
+        // sprites that share an image.
         for group in self.images.chunk_by(|a, b| a == b) {
             let end = start + u32::try_from(group.len()).unwrap();
 
             if let Some(image) = gpu.get(group[0]) {
-                let bindings = device.create_bind_group(
-                    "lumen receiver",
-                    layout,
-                    &BindGroupEntries::with_indices((
-                        (6, &image.texture_view),
-                        (7, &image.sampler),
-                        (8, self.rays.binding().unwrap()),
-                        (9, self.planes.binding().unwrap()),
-                    )),
-                );
+                let artwork = (6, &image.texture_view);
+
+                let sampler = (7, &image.sampler);
+
+                let rays = (8, self.rays.binding().unwrap());
+
+                let planes = (9, self.planes.binding().unwrap());
+
+                let bindings = if mixed {
+                    let (mask, params, points) = ground;
+
+                    device.create_bind_group(
+                        "lumen mixed sprites",
+                        layout,
+                        &BindGroupEntries::with_indices((
+                            (1, mask),
+                            (2, params.clone()),
+                            (3, points),
+                            artwork,
+                            sampler,
+                            rays,
+                            planes,
+                        )),
+                    )
+                } else {
+                    device.create_bind_group(
+                        "lumen receiver",
+                        layout,
+                        &BindGroupEntries::with_indices((artwork, sampler, rays, planes)),
+                    )
+                };
 
                 pass.set_bind_group(0, &bindings, &[]);
 

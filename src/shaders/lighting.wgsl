@@ -144,3 +144,31 @@ fn composite(@builtin(position) pos: vec4f) -> @location(0) vec4f {
 
     return vec4f(base.rgb * light, base.a);
 }
+
+// ------------------------------------------------------------
+// Emissive and receiver colour correction
+// ------------------------------------------------------------
+
+@group(0) @binding(10)
+var correction: texture_2d<f32>;
+
+fn ground_light(pixel: vec2i) -> vec3f {
+    let blocked = textureLoad(mask, pixel, 0).r;
+
+    let lamps = textureLoad(points, pixel, 0).rgb;
+
+    return sun.ambient.rgb + (1.0 - blocked) * sun.direct.rgb + lamps;
+}
+
+@fragment
+fn corrected(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let pixel = vec2i(pos.xy);
+
+    let base = textureLoad(scene, pixel, 0);
+
+    let delta = textureLoad(correction, pixel, 0).rgb;
+
+    let colour = base.rgb * ground_light(pixel) + delta;
+
+    return vec4f(max(colour, vec3f(0.0)), base.a);
+}

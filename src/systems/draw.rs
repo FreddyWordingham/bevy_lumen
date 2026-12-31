@@ -136,6 +136,8 @@ pub(crate) fn draw(
     // --------------------------------------------------------
 
     if frame.targets.as_ref().is_none_or(|(old, _, _)| *old != size) {
+        frame.correction = None;
+
         frame.targets = Some((
             size,
             texture(&device, size, MASK, "lumen sun mask"),
@@ -217,9 +219,27 @@ pub(crate) fn draw(
     // Pass 3. Accumulate point lights and receiving surfaces.
     // --------------------------------------------------------
 
-    frame
-        .receivers
-        .accumulate(encoder, attachment(points), atlas, &frame.points, &device, &images, p);
+    let batch = &frame.receivers;
+
+    let mixed = !batch.images.is_empty() && p.mixed.is_some();
+
+    let correction = mixed.then(|| {
+        &*frame
+            .correction
+            .get_or_insert_with(|| texture(&device, size, POINT_MAP, "lumen sprite corrections"))
+    });
+
+    batch.accumulate(
+        encoder,
+        attachment(points),
+        correction.map(attachment),
+        (mask, &params, points),
+        atlas,
+        &frame.points,
+        &device,
+        &images,
+        p,
+    );
 
     // --------------------------------------------------------
     // Pass 4. Apply illumination to the scene.
@@ -227,19 +247,30 @@ pub(crate) fn draw(
 
     let post = target.post_process_write();
 
-    let group = device.create_bind_group(
-        "lumen lighting",
-        &p.layout,
-        &BindGroupEntries::sequential((post.source, mask, params, points)),
-    );
+    let (pipeline, group) = if let Some(delta) = correction {
+        let entries = BindGroupEntries::with_indices(((0, post.source), (1, mask), (2, params), (3, points), (10, delta)));
+
+        (
+            &p.corrected,
+            device.create_bind_group("lumen corrected", &p.corrected_layout, &entries),
+        )
+    } else {
+        let entries = BindGroupEntries::sequential((post.source, mask, params, points));
+
+        (&p.composite, device.create_bind_group("lumen lighting", &p.layout, &entries))
+    };
 
     let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
         label: Some("lumen composite"),
+
         color_attachments: &[Some(attachment(post.destination))],
+
         ..default()
     });
 
-    pass.set_pipeline(&p.composite);
+    pass.set_pipeline(pipeline);
+
     pass.set_bind_group(0, &group, &[]);
+
     pass.draw(0..3, 0..1);
 }

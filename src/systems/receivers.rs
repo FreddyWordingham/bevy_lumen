@@ -7,7 +7,7 @@ use bevy::{
 };
 
 use crate::{
-    components::{LightAnchor, ShadowCaster, ShadowOwner, ShadowReceiver},
+    components::{Emissive, LightAnchor, ShadowCaster, ShadowOwner, ShadowReceiver},
     resources::{Lighting, ShadowIndex},
     types::{ReceiverBatch, ShadowMobility, Source},
 };
@@ -18,14 +18,17 @@ type Visual = (
     &'static Anchor,
     &'static GlobalTransform,
     &'static ViewVisibility,
-    &'static ShadowReceiver,
+    Option<&'static ShadowReceiver>,
+    Option<&'static Emissive>,
     Option<&'static LightAnchor>,
     Option<&'static RenderLayers>,
 );
 
+type Tagged = Or<(With<ShadowReceiver>, With<Emissive>)>;
+
 #[derive(SystemParam)]
 pub(crate) struct Receivers<'w, 's> {
-    pub(crate) sprites: Query<'w, 's, Visual>,
+    pub(crate) sprites: Query<'w, 's, Visual, Tagged>,
     owners: Query<'w, 's, &'static ShadowOwner>,
     casters: Query<'w, 's, &'static ShadowCaster>,
     images: Option<Res<'w, Assets<Image>>>,
@@ -191,7 +194,7 @@ impl Receivers<'_, '_> {
         }
 
         // Collect visible sprites on this camera's layers.
-        for (id, sprite, _, transform, visible, _, _, mask) in &self.sprites {
+        for (id, sprite, _, transform, visible, _, _, _, mask) in &self.sprites {
             if visible.get()
                 && layers.intersects(mask.unwrap_or_default())
                 && matches!(sprite.image_mode, SpriteImageMode::Auto)
@@ -200,11 +203,18 @@ impl Receivers<'_, '_> {
             }
         }
 
-        // Draw lower receiving sprites first.
+        // Draw lower sprites first.
         b.order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
 
         for i in 0..b.order.len() {
-            let (id, sprite, anchor, transform, _, &mode, offset, _) = self.sprites.get(b.order[i].1).unwrap();
+            let (id, sprite, anchor, transform, _, receiver, emission, offset, _) = self.sprites.get(b.order[i].1).unwrap();
+
+            // Emission takes precedence over receiver lighting.
+            let mode = if emission.is_some() {
+                ShadowReceiver::Surface
+            } else {
+                receiver.copied().unwrap_or_default()
+            };
 
             let Some((size, uv, span)) = self.region(sprite) else {
                 continue;
@@ -232,7 +242,7 @@ impl Receivers<'_, '_> {
 
             let mut sample = centre;
 
-            // Anchored receivers use one physical lighting position across the whole sprite.
+            // Anchored receivers use a single lighting position.
             if mode == ShadowReceiver::Anchored {
                 sample = matrix.transform_point3(offset.map_or(Vec2::ZERO, |a| a.0).extend(0.0)).xy();
 
@@ -258,7 +268,18 @@ impl Receivers<'_, '_> {
 
             let first = b.rays.len();
 
-            self.lighting(b, index, sky, self.owner(id), area, mode, height);
+            let tint = sprite.color.to_linear();
+
+            // A negative strength identifies an ordinary receiver.
+            let strength = if let Some(emission) = emission {
+                b.has_emissive = true;
+
+                emission.strength()
+            } else {
+                self.lighting(b, index, sky, self.owner(id), area, mode, height);
+
+                -1.0
+            };
 
             let cutoff = match sprite.alpha_mode {
                 SpriteAlphaMode::Blend => -1.0,
@@ -299,6 +320,11 @@ impl Receivers<'_, '_> {
                 // Alpha mode and anchored flag.
                 cutoff,
                 f32::from(mode == ShadowReceiver::Anchored),
+                // Linear tint and emission strength.
+                tint.red,
+                tint.green,
+                tint.blue,
+                strength,
             ]);
         }
     }

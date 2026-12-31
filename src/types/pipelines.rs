@@ -30,7 +30,7 @@ const fn attr(shader_location: u32, offset: u64, format: VertexFormat) -> Vertex
 }
 
 const QUAD: RawVertexBufferLayout<'static> = RawVertexBufferLayout {
-    array_stride: 88,
+    array_stride: 104,
     step_mode: VertexStepMode::Instance,
     attributes: &[
         attr(0, 0, VertexFormat::Float32x4),
@@ -39,6 +39,7 @@ const QUAD: RawVertexBufferLayout<'static> = RawVertexBufferLayout {
         attr(3, 48, VertexFormat::Float32x4),
         attr(4, 64, VertexFormat::Float32x4),
         attr(5, 80, VertexFormat::Float32x2),
+        attr(6, 88, VertexFormat::Float32x4),
     ],
 };
 
@@ -48,6 +49,9 @@ pub(crate) struct Pipelines {
     pub(crate) mask: RenderPipeline,
     pub(crate) points: RenderPipeline,
     pub(crate) receiver: Option<(RenderPipeline, BindGroupLayout)>,
+    pub(crate) mixed: Option<(RenderPipeline, BindGroupLayout)>,
+    pub(crate) corrected: RenderPipeline,
+    pub(crate) corrected_layout: BindGroupLayout,
     pub(crate) composite: RenderPipeline,
     pub(crate) point_layout: BindGroupLayout,
     pub(crate) layout: BindGroupLayout,
@@ -63,12 +67,6 @@ impl Pipelines {
 
             source: ShaderSource::Wgsl(if supported { WITH_RECEIVERS } else { BASE }.into()),
         });
-
-        let attr = |shader_location, offset, format| VertexAttribute {
-            format,
-            offset,
-            shader_location,
-        };
 
         // Shared directional and point shadow vertices.
         let vertices = [Some(RawVertexBufferLayout {
@@ -150,27 +148,29 @@ impl Pipelines {
 
         let mask = build("mask_vertex", "mask_fragment", MASK, &vertices, blend(BlendOperation::Max));
 
-        let points = build(
-            "point_vertex",
-            "point_fragment",
-            POINT_MAP,
-            &instances,
-            blend(BlendOperation::Add),
-        );
+        let additive = blend(BlendOperation::Add);
 
-        let receiver = supported.then(|| {
-            let pipeline = build(
-                "receiver_vertex",
-                "receiver_fragment",
-                POINT_MAP,
-                &[Some(QUAD)],
-                Some(BlendState::ALPHA_BLENDING),
-            );
+        let points = build("point_vertex", "point_fragment", POINT_MAP, &instances, additive);
 
-            let layout = pipeline.get_bind_group_layout(0).into();
+        let surface = |fragment| {
+            supported.then(|| {
+                let alpha = Some(BlendState::ALPHA_BLENDING);
 
-            (pipeline, layout)
-        });
+                let pipeline = build("receiver_vertex", fragment, POINT_MAP, &[Some(QUAD)], alpha);
+
+                let layout = pipeline.get_bind_group_layout(0).into();
+
+                (pipeline, layout)
+            })
+        };
+
+        let receiver = surface("receiver_fragment");
+
+        let mixed = surface("mixed_fragment");
+
+        let corrected = build("fullscreen", "corrected", format, &[], None);
+
+        let corrected_layout = corrected.get_bind_group_layout(0).into();
 
         let composite = build("fullscreen", "composite", format, &[], None);
 
@@ -180,6 +180,7 @@ impl Pipelines {
 
         let sampler = device.create_sampler(&SamplerDescriptor {
             mag_filter: FilterMode::Linear,
+
             min_filter: FilterMode::Linear,
 
             ..default()
@@ -190,6 +191,9 @@ impl Pipelines {
             mask,
             points,
             receiver,
+            mixed,
+            corrected,
+            corrected_layout,
             composite,
             point_layout,
             layout,

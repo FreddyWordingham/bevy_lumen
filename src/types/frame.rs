@@ -17,6 +17,8 @@ pub(crate) struct Frame {
     pub(crate) params: RawBufferVec<[f32; 4]>,
     /// Centre, two radius vectors, RGB, tile origin and tile width.
     pub(crate) points: RawBufferVec<[f32; 12]>,
+    /// Optional signed colour correction for the current target size.
+    pub(crate) correction: Option<TextureView>,
     /// Camera dimensions, sunlight mask and point light map.
     pub(crate) targets: Option<(UVec2, TextureView, TextureView)>,
     /// Previous requested resolutions and allocation statistics.
@@ -33,6 +35,7 @@ impl Default for Frame {
             atlas_vertices: RawBufferVec::new(BufferUsages::VERTEX),
             params: RawBufferVec::new(BufferUsages::UNIFORM),
             points: RawBufferVec::new(BufferUsages::VERTEX),
+            correction: None,
             targets: None,
             atlas_state: AtlasState::default(),
             atlas: None,

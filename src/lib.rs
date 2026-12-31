@@ -12,9 +12,10 @@ mod systems;
 mod types;
 mod utils;
 
-pub use components::{GridLight, GridLightOffset, PointLight, ShadowCaster};
-#[cfg(feature = "render")]
-pub use components::{LightAnchor, LumenCamera, ShadowAtlasSettings, ShadowOwner, ShadowPriority, ShadowReceiver};
+pub use components::{
+    Emissive, GridLight, GridLightOffset, LightAnchor, LumenCamera, PointLight, ShadowAtlasSettings, ShadowCaster, ShadowOwner,
+    ShadowPriority, ShadowReceiver,
+};
 pub use errors::LightGridError;
 pub use plugin::LumenPlugin;
 pub use resources::{IlluminationGrid, Lighting, LightingSettings, ShadowIndex};
@@ -25,11 +26,10 @@ pub use types::{CellLight, DirectionalLight, LightGridStats, OccluderShape, Shad
 /// Common imports for the lighting plugin and its settings.
 pub mod prelude {
     pub use crate::{
-        AmbientLightSettings, CellLight, DayCycleSettings, DirectionalLight, DirectionalLightSettings, GridLight,
-        GridLightOffset, IlluminationGrid, LightGridError, LightGridStats, Lighting, LightingSettings, LumenFixedUpdateSet,
-        LumenPlugin, LumenPostUpdateSet, OccluderShape, PointLight, PointLightSettings, ShadowCaster, ShadowFootprint,
-        ShadowIndex, ShadowMesh, ShadowMobility,
+        AmbientLightSettings, CellLight, DayCycleSettings, DirectionalLight, DirectionalLightSettings, Emissive, GridLight,
+        GridLightOffset, IlluminationGrid, LightAnchor, LightGridError, LightGridStats, Lighting, LightingSettings,
+        LumenCamera, LumenFixedUpdateSet, LumenPlugin, LumenPostUpdateSet, OccluderShape, PointLight, PointLightSettings,
+        ShadowAtlasSettings, ShadowCaster, ShadowFootprint, ShadowIndex, ShadowMesh, ShadowMobility, ShadowOwner,
+        ShadowPriority, ShadowReceiver,
     };
-    #[cfg(feature = "render")]
-    pub use crate::{LightAnchor, LumenCamera, ShadowAtlasSettings, ShadowOwner, ShadowPriority, ShadowReceiver};
 }

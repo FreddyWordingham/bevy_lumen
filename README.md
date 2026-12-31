@@ -1,5 +1,13 @@
 # bevy_lumen
-Height-aware 2D lighting for Bevy, featuring dynamic shadows, directional sunlight, point lights, adaptive shadow atlases, day/night cycles, and headless gameplay illumination queries.
+Height-aware 2D lighting for Bevy, featuring dynamic shadows, directional sunlight, point lights, adaptive shadow atlases, day/night cycles, and gameplay illumination queries.
+
+Rendering is built in. Add `LumenPlugin` after Bevy's `DefaultPlugins` and attach
+`LumenCamera` to your `Camera2d`. The optional `visualizer` feature enables the
+extra dependencies used by the interactive examples.
+
+```sh
+cargo run --features visualizer --example emissive
+```
 
 ## Configure the day cycle
 

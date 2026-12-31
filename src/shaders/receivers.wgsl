@@ -129,6 +129,9 @@ struct ReceiverVertex {
 
     @interpolate(flat)
     @location(4) fixed_light: vec3f,
+
+    @interpolate(flat)
+    @location(5) material: vec4f,
 }
 
 @vertex
@@ -140,6 +143,7 @@ fn receiver_vertex(
     @location(3) rect: vec4f,
     @location(4) data: vec4f,
     @location(5) flags: vec2f,
+    @location(6) material: vec4f,
 ) -> ReceiverVertex {
     let q = array(
             vec2f(-1, -1),
@@ -160,42 +164,83 @@ fn receiver_vertex(
 
     var fixed_light = vec3f(0.0);
 
-    // Anchored receivers evaluate a uniform sample
-    // in the vertex stage.
     if flags.y > 0.0 {
         fixed_light = irradiance(p, limits);
     }
 
-    return ReceiverVertex(vec4f(xy, 0, 1), uv, p, limits, vec3f(data.w, flags), fixed_light);
+    return ReceiverVertex(
+            vec4f(xy, 0, 1),
+            uv,
+            p,
+            limits,
+            vec3f(data.w, flags),
+            fixed_light,
+            material,
+        );
+}
+
+fn coverage(alpha: f32, options: vec3f) -> f32 {
+    let a = alpha * options.x;
+
+    let cutoff = options.y;
+
+    // Opaque.
+    if cutoff < -1.5 {
+        return 1.0;
+    }
+
+    // Alpha mask.
+    if cutoff >= 0.0 {
+        return select(0.0, 1.0, a >= cutoff);
+    }
+
+    // Ordinary alpha blending.
+    return clamp(a, 0.0, 1.0);
+}
+
+fn direct_light(v: ReceiverVertex) -> vec3f {
+    if v.options.z > 0.0 {
+        return v.fixed_light;
+    }
+
+    return irradiance(v.world, v.limits);
 }
 
 @fragment
 fn receiver_fragment(v: ReceiverVertex) -> @location(0) vec4f {
-    var a = textureSample(artwork, artwork_sampler, v.uv).a * v.options.x;
+    let texel = textureSample(artwork, artwork_sampler, v.uv);
 
-    let cutoff = v.options.y;
+    let a = coverage(texel.a, v.options);
 
-    // Opaque sprite.
-    if cutoff < -1.5 {
-        a = 1.0;
-    }
-
-    // Alpha-masked sprite.
-    if cutoff >= 0.0 {
-        a = select(0.0, 1.0, a >= cutoff);
-    }
-
-    // Preserve ground illumination beneath
-    // transparent artwork.
     if a <= 0.0 {
         discard;
     }
 
-    var rgb = v.fixed_light;
+    return vec4f(direct_light(v), a);
+}
 
-    if v.options.z == 0.0 {
-        rgb = irradiance(v.world, v.limits);
+@fragment
+fn mixed_fragment(v: ReceiverVertex) -> @location(0) vec4f {
+    let texel = textureSample(artwork, artwork_sampler, v.uv);
+
+    let a = coverage(texel.a, v.options);
+
+    if a <= 0.0 {
+        discard;
     }
 
-    return vec4f(rgb, a);
+    var desired = vec3f(v.material.w);
+
+    // Negative emission identifies a normal receiver.
+    if v.material.w < 0.0 {
+        desired = sun.ambient.rgb + direct_light(v);
+    }
+
+    let albedo = texel.rgb * v.material.rgb;
+
+    let ground = ground_light(vec2i(v.position.xy));
+
+    let delta = albedo * (desired - ground);
+
+    return vec4f(delta, a);
 }
