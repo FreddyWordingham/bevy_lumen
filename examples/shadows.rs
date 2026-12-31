@@ -1,6 +1,12 @@
 use std::f32::consts::TAU;
 
-use bevy::{camera::ScalingMode, mesh::PrimitiveTopology, prelude::*, text::FontSize};
+use bevy::{
+    camera::{CameraUpdateSystems, ScalingMode},
+    ecs::entity::EntityHashSet,
+    mesh::PrimitiveTopology,
+    prelude::*,
+    text::FontSize,
+};
 use bevy_lumen::{PointLight, prelude::*};
 
 #[derive(Resource)]
@@ -26,7 +32,10 @@ fn main() {
         })
         .add_systems(Startup, setup)
         .add_systems(Update, controls)
-        .add_systems(PostUpdate, draw.after(TransformSystems::Propagate))
+        .add_systems(
+            PostUpdate,
+            draw.after(LumenPostUpdateSet::SyncCasters).after(CameraUpdateSystems),
+        )
         .run();
 }
 
@@ -105,7 +114,7 @@ fn controls(
     mut sky: ResMut<Lighting>,
     settings: Res<LightingSettings>,
 ) {
-    use KeyCode::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, KeyR, KeyT, Space};
+    use KeyCode::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, KeyD, KeyR, KeyT, Space};
 
     if keys.just_pressed(Space) {
         view.point = !view.point;
@@ -113,6 +122,10 @@ fn controls(
 
     if keys.just_pressed(KeyT) {
         view.wire = !view.wire;
+    }
+
+    if keys.just_pressed(KeyD) {
+        sky.dynamic_shadows = !sky.dynamic_shadows;
     }
 
     let dt = time.delta_secs();
@@ -142,7 +155,9 @@ fn controls(
 fn draw(
     view: Res<Preview>,
     sky: Res<Lighting>,
-    casters: Query<(&ShadowCaster, &GlobalTransform)>,
+    index: Res<ShadowIndex>,
+    camera: Single<&Projection, With<Camera2d>>,
+    mut active: Local<EntityHashSet>,
     mut shadows: Local<ShadowMesh>,
     handle: Single<&Mesh2d>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -184,19 +199,27 @@ fn draw(
         gizmos.circle_2d(view.pos, 0.10, dark);
     }
 
-    // Build the shadow geometry.
+    // The preview camera is fixed at the origin with no rotation.
+    let Projection::Orthographic(projection) = &**camera else {
+        return;
+    };
+    let area = projection.area;
     shadows.clear();
+    active.clear();
 
-    let footprints: Vec<_> = casters
-        .iter()
-        .filter_map(|(caster, transform)| caster.footprint(transform))
-        .collect();
-
-    for fp in &footprints {
+    if sky.enabled && sky.static_shadows {
         if view.point {
-            shadows.point(fp, &lamp, view.pos);
+            index.visit_point(&lamp, view.pos, sky.dynamic_shadows, |id, fp| {
+                active.insert(id);
+                shadows.point(fp, &lamp, view.pos);
+            });
         } else {
-            shadows.directional(fp, &sky.directional_light, sky.max_shadow_length);
+            let sun = &sky.directional_light;
+            let cap = sky.max_shadow_length;
+            index.visit_directional(sun, area, cap, sky.dynamic_shadows, |id, fp| {
+                active.insert(id);
+                shadows.directional(fp, sun, cap);
+            });
         }
     }
 
@@ -210,15 +233,20 @@ fn draw(
     }
 
     // Draw the occluders over their shadows.
-    for fp in &footprints {
+    index.visit_rect(area, |id, fp| {
+        let color = if active.contains(&id) {
+            Color::srgb(0.94, 0.37, 0.19)
+        } else {
+            Color::srgb(0.54, 0.64, 0.70)
+        };
         let p = fp.vertices();
 
         for edge in p[1..].windows(2) {
-            fill([p[0], edge[0], edge[1]], 2.0, Color::srgb(0.94, 0.37, 0.19));
+            fill([p[0], edge[0], edge[1]], 2.0, color);
         }
 
         gizmos.linestrip_2d(p.iter().copied().chain([p[0]]), Color::srgb(0.33, 0.14, 0.13));
-    }
+    });
 
     // Update the Bevy mesh.
     let mut mesh = meshes.get_mut(&handle.0).unwrap();
@@ -246,7 +274,10 @@ fn draw(
     };
 
     **text = Text::new(format!(
-        "{mode}   |   {} triangles   |   Space light   Arrows move   R rotate   T mesh",
+        "{mode}   |   {}/{} candidates   {} rebuilt   {} triangles\nSpace light   Arrows move   R rotate   D dynamic   T mesh",
+        active.len(),
+        index.len(),
+        index.rebuilt(),
         shadows.triangles.len()
     ));
 }

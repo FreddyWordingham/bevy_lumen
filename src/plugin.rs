@@ -1,9 +1,9 @@
 use bevy::prelude::*;
 
 use crate::{
-    resources::{IlluminationGrid, Lighting, LightingSettings},
-    sets::LumenFixedUpdateSet,
-    systems::sync_grid_lights,
+    resources::{IlluminationGrid, Lighting, LightingSettings, ShadowIndex},
+    sets::{LumenFixedUpdateSet, LumenPostUpdateSet},
+    systems::{sync_grid_lights, sync_shadow_casters},
 };
 
 pub struct LumenPlugin;
@@ -20,6 +20,12 @@ impl Plugin for LumenPlugin {
             app.insert_resource(lighting);
         }
 
+        // Visual shadow geometry.
+        app.init_resource::<ShadowIndex>()
+            .configure_sets(PostUpdate, LumenPostUpdateSet::SyncCasters.after(TransformSystems::Propagate))
+            .add_systems(PostUpdate, sync_shadow_casters.in_set(LumenPostUpdateSet::SyncCasters));
+
+        // Gameplay illumination grid.
         app.configure_sets(
             FixedUpdate,
             (LumenFixedUpdateSet::Sync, LumenFixedUpdateSet::Commit)
