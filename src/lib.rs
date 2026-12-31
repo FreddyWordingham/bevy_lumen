@@ -11,6 +11,8 @@ mod systems;
 mod types;
 mod utils;
 
+#[cfg(feature = "render")]
+pub use components::LumenCamera;
 pub use components::{GridLight, GridLightOffset, PointLight, ShadowCaster};
 pub use errors::LightGridError;
 pub use plugin::LumenPlugin;
@@ -21,6 +23,8 @@ pub use types::{CellLight, DirectionalLight, LightGridStats, OccluderShape, Shad
 
 /// Common imports for the lighting plugin and its settings.
 pub mod prelude {
+    #[cfg(feature = "render")]
+    pub use crate::LumenCamera;
     pub use crate::{
         AmbientLightSettings, CellLight, DayCycleSettings, DirectionalLight, DirectionalLightSettings, GridLight,
         GridLightOffset, IlluminationGrid, LightGridError, LightGridStats, Lighting, LightingSettings, LumenFixedUpdateSet,

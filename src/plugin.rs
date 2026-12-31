@@ -1,5 +1,7 @@
 use bevy::prelude::*;
 
+#[cfg(feature = "render")]
+use crate::utils::install_renderer;
 use crate::{
     resources::{IlluminationGrid, Lighting, LightingSettings, ShadowIndex},
     sets::{LumenFixedUpdateSet, LumenPostUpdateSet},
@@ -24,6 +26,10 @@ impl Plugin for LumenPlugin {
         app.init_resource::<ShadowIndex>()
             .configure_sets(PostUpdate, LumenPostUpdateSet::SyncCasters.after(TransformSystems::Propagate))
             .add_systems(PostUpdate, sync_shadow_casters.in_set(LumenPostUpdateSet::SyncCasters));
+
+        // Optional GPU renderer.
+        #[cfg(feature = "render")]
+        install_renderer(app);
 
         // Gameplay illumination grid.
         app.configure_sets(

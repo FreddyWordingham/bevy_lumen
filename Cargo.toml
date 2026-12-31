@@ -4,10 +4,11 @@ version = "0.0.0"
 edition = "2024"
 
 [features]
+render = ["bevy/bevy_sprite_render"]
 visualizer = [
+    "render",
     "bevy/async_executor",
     "bevy/bevy_gizmos_render",
-    "bevy/bevy_sprite_render",
     "bevy/bevy_ui_render",
     "bevy/bevy_winit",
     "bevy/default_font",
@@ -43,4 +44,8 @@ redundant_pub_crate = "allow"
 
 [[example]]
 name = "shadows"
+required-features = ["visualizer"]
+
+[[example]]
+name = "sunlight"
 required-features = ["visualizer"]

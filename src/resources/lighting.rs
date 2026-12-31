@@ -35,7 +35,7 @@ impl Lighting {
     /// Maximum horizontal run of a rendered sun shadow, in metres.
     pub const MAX_SHADOW_LENGTH: f32 = 1024.0;
 
-    const fn shadow_limit(&self) -> f32 {
+    pub(crate) const fn shadow_limit(&self) -> f32 {
         if self.max_shadow_length.is_nan() {
             return 0.0;
         }
