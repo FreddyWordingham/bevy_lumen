@@ -1,5 +1,5 @@
 // ------------------------------------------------------------
-// Directional shadow mask
+// Shared shadow mask rendering
 // ------------------------------------------------------------
 
 struct MaskVertex {
@@ -21,10 +21,21 @@ fn mask_fragment(v: MaskVertex) -> @location(0) f32 {
 // Point lights
 // ------------------------------------------------------------
 
+@group(0) @binding(4)
+var atlas: texture_2d<f32>;
+
+@group(0) @binding(5)
+var linear_sampler: sampler;
+
 struct PointVertex {
     @builtin(position) position: vec4f,
+
     @location(0) local: vec2f,
+
     @location(1) rgb: vec3f,
+
+    @interpolate(flat)
+    @location(2) tile: vec3f,
 }
 
 @vertex
@@ -34,6 +45,7 @@ fn point_vertex(
     @location(1) axis_x: vec2f,
     @location(2) axis_y: vec2f,
     @location(3) rgb: vec3f,
+    @location(4) tile: vec3f,
 ) -> PointVertex {
     let corners = array(
             vec2f(-1, -1),
@@ -48,21 +60,40 @@ fn point_vertex(
 
     let pos = center + axis_x * uv.x + axis_y * uv.y;
 
-    return PointVertex(vec4f(pos, 0, 1), uv, rgb);
+    return PointVertex(vec4f(pos, 0, 1), uv, rgb, tile);
 }
 
 @fragment
 fn point_fragment(v: PointVertex) -> @location(0) vec4f {
     let q = dot(v.local, v.local);
 
-    // Outside the circular area of influence.
+    // Outside the light's circular area.
     if q >= 1.0 {
         discard;
     }
 
+    var visibility = 1.0;
+
+    let side = v.tile.z;
+
+    // A zero-width tile means the light has no shadow mask.
+    if side > 0.0 {
+        // Match the CPU's light-local to texture mapping.
+        let uv = v.local * vec2f(0.5, -0.5) + vec2f(0.5);
+
+        // Prevent linear filtering across tile boundaries.
+        let pixel = clamp(uv * side, vec2f(0.5), vec2f(side - 0.5));
+
+        let coord = (v.tile.xy + pixel) / vec2f(textureDimensions(atlas));
+
+        let opacity = textureSampleLevel(atlas, linear_sampler, coord, 0.0).r;
+
+        visibility = 1.0 - opacity;
+    }
+
     let weight = (1.0 - q) * (1.0 - q) / (1.0 + 3.2 * q);
 
-    return vec4f(v.rgb * weight, 0.0);
+    return vec4f(v.rgb * weight * visibility, 0.0);
 }
 
 // ------------------------------------------------------------
@@ -99,7 +130,6 @@ fn composite(@builtin(position) pos: vec4f) -> @location(0) vec4f {
 
     let blocked = textureLoad(mask, pixel, 0).r;
 
-    // Directional shadow debugging.
     if sun.ambient.w > 0.5 {
         return vec4f(vec3f(blocked), 1);
     }

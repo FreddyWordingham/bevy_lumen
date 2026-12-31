@@ -2,8 +2,9 @@ use bevy::{math::Affine2, prelude::*, render::Extract};
 
 use crate::{
     components::{LumenCamera, PointLight, ShadowCaster},
+    constants::{MAX_OCCUPIED_SHADOWS_TILES, TEXELS_PER_ATLAS_AXIS, TEXELS_PER_TILE_AXIS, TILES_PER_ATLAS_AXIS},
     resources::{Frames, Lighting, ShadowIndex},
-    types::ShadowMesh,
+    types::{Frame, ShadowMesh},
 };
 
 type CameraData = (
@@ -14,8 +15,8 @@ type CameraData = (
     &'static LumenCamera,
 );
 
-/// World-to-clip transform and conservative world bounds
-/// for a full-target camera.
+/// World-to-clip transformation and conservative
+/// visible world bounds.
 fn mapping(camera: &Camera, transform: &GlobalTransform) -> Option<(Affine2, Rect)> {
     if !camera.is_active || camera.viewport.is_some() || camera.physical_target_size().is_none() {
         return None;
@@ -30,7 +31,7 @@ fn mapping(camera: &Camera, transform: &GlobalTransform) -> Option<(Affine2, Rec
     plane(camera.clip_from_view() * world.inverse())
 }
 
-/// Restrict the orthographic mapping to the XY plane.
+/// Restrict an orthographic mapping to the XY plane.
 fn plane(m: Mat4) -> Option<(Affine2, Rect)> {
     let clip = Affine2::from_cols(m.x_axis.xy(), m.y_axis.xy(), m.w_axis.xy());
 
@@ -49,16 +50,14 @@ fn plane(m: Mat4) -> Option<(Affine2, Rect)> {
     Some((clip, bounds))
 }
 
-/// Pack one visible light. Radius is always in world metres.
-fn point_instance(light: &PointLight, pos: Vec2, scale: f32, clip: Affine2, bounds: Rect) -> Option<[f32; 9]> {
+/// Pack the screen-space data for a visible point light.
+fn point_instance(light: &PointLight, pos: Vec2, scale: f32, clip: Affine2, bounds: Rect) -> Option<[f32; 12]> {
     let r = light.radius;
 
     if !(pos.is_finite() && r > 0.0 && r <= PointLight::MAX_RADIUS) {
         return None;
     }
 
-    // Include lights outside the camera whose discs
-    // reach into view.
     let nearest = pos.clamp(bounds.min, bounds.max);
 
     if pos.distance_squared(nearest) >= r * r {
@@ -84,19 +83,130 @@ fn point_instance(light: &PointLight, pos: Vec2, scale: f32, clip: Affine2, boun
         return None;
     }
 
-    Some([center.x, center.y, x.x, x.y, y.x, y.y, rgb.x, rgb.y, rgb.z])
+    Some([
+        center.x, center.y, x.x, x.y, y.x, y.y, rgb.x, rgb.y, rgb.z, // Atlas allocation is assigned later.
+        0.0, 0.0, 0.0,
+    ])
 }
 
-/// Extract per-camera lighting before the render passes run.
-#[allow(clippy::needless_pass_by_value)]
+/// Top-left texel and side length.
+///
+/// A zero side means fully visible.
+fn tile(slot: u16) -> Option<Vec3> {
+    (slot < MAX_OCCUPIED_SHADOWS_TILES).then(|| {
+        vec3(
+            f32::from(slot % TILES_PER_ATLAS_AXIS * TEXELS_PER_TILE_AXIS),
+            f32::from(slot / TILES_PER_ATLAS_AXIS * TEXELS_PER_TILE_AXIS),
+            f32::from(TEXELS_PER_TILE_AXIS),
+        )
+    })
+}
+
+/// Map light-local XY in [-1, 1] into atlas clip space.
+fn atlas_clip(local: Vec2, tile: Vec3) -> Vec2 {
+    let uv = (local * vec2(0.5, -0.5) + Vec2::splat(0.5)).clamp(Vec2::ZERO, Vec2::ONE);
+
+    let pixel = tile.xy() + uv * tile.z;
+
+    pixel / f32::from(TEXELS_PER_ATLAS_AXIS) * vec2(2.0, -2.0) + vec2(-1.0, 1.0)
+}
+
+/// A visible light awaiting atlas allocation.
+pub(crate) struct Candidate {
+    id: Entity,
+    light: PointLight,
+    pos: Vec2,
+    instance: [f32; 12],
+}
+
+/// Generate point shadow geometry and assign atlas tiles.
+///
+/// Only a light with projected triangles consumes a slot.
+fn pack_lights(
+    visible: &mut [Candidate],
+    frame: &mut Frame,
+    sky: &Lighting,
+    index: &ShadowIndex,
+    casters: &Query<&ShadowCaster>,
+    mesh: &mut ShadowMesh,
+) {
+    // Stable ordering when the camera could exceed the available atlas capacity.
+    if visible.len() > usize::from(MAX_OCCUPIED_SHADOWS_TILES) {
+        visible.sort_unstable_by_key(|c| c.id);
+    }
+
+    let mut used = 0;
+
+    for candidate in visible {
+        let light = &candidate.light;
+
+        let pos = candidate.pos;
+
+        let mut instance = candidate.instance;
+
+        if sky.static_shadows && light.shadows && light.height.is_finite() && light.height > 0.0 {
+            let slot = tile(used);
+
+            let mut needs_tile = false;
+
+            index.visit_point(light, pos, sky.dynamic_shadows, |entity, fp| {
+                let Ok(caster) = casters.get(entity) else {
+                    return;
+                };
+
+                mesh.clear();
+
+                mesh.point(fp, light, pos);
+
+                if mesh.triangles.is_empty() {
+                    return;
+                }
+
+                needs_tile = true;
+
+                let Some(rect) = slot else {
+                    return;
+                };
+
+                let opacity = caster.opacity.clamp(0.0, 1.0);
+
+                for &point in mesh.triangles.iter().flatten() {
+                    let local = (point - pos) / light.radius;
+
+                    let p = atlas_clip(local, rect);
+
+                    frame.atlas_vertices.push([p.x, p.y, opacity]);
+                }
+            });
+
+            if needs_tile {
+                // A missing tile would allow light
+                // to leak through solid obstacles.
+                let Some(rect) = slot else {
+                    continue;
+                };
+
+                instance[9..].copy_from_slice(&rect.to_array());
+
+                used += 1;
+            }
+        }
+
+        frame.points.push(instance);
+    }
+}
+
+/// Extract per-camera lighting and shadow geometry.
+#[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 pub(crate) fn extract(
     cameras: Extract<Query<CameraData, With<Camera2d>>>,
     sky: Extract<Res<Lighting>>,
     index: Extract<Res<ShadowIndex>>,
     casters: Extract<Query<&ShadowCaster>>,
-    lights: Extract<Query<(&PointLight, &GlobalTransform)>>,
+    lights: Extract<Query<(Entity, &PointLight, &GlobalTransform)>>,
     mut frames: ResMut<Frames>,
     mut scratch: Local<ShadowMesh>,
+    mut visible: Local<Vec<Candidate>>,
 ) {
     // Release resources belonging to removed cameras.
     frames.0.retain(|&id, _| sky.enabled && cameras.contains(id));
@@ -120,6 +230,7 @@ pub(crate) fn extract(
         let frame = frames.0.entry(id).or_default();
 
         frame.vertices.clear();
+        frame.atlas_vertices.clear();
         frame.params.clear();
         frame.points.clear();
 
@@ -129,19 +240,33 @@ pub(crate) fn extract(
 
         frame.params.push(direct.extend(0.0).to_array());
 
-        // Stage 6A previews all lights without point shadows.
+        // ----------------------------------------------------
+        // Point lights
+        // ----------------------------------------------------
+
         if !options.show_mask && sky.point_light_scale > 0.0 {
-            for (light, transform) in &lights {
+            visible.clear();
+
+            for (id, light, transform) in &lights {
                 let pos = transform.translation().xy();
 
                 if let Some(instance) = point_instance(light, pos, sky.point_light_scale, clip, bounds) {
-                    frame.points.push(instance);
+                    visible.push(Candidate {
+                        id,
+                        light: *light,
+                        pos,
+                        instance,
+                    });
                 }
             }
+
+            pack_lights(&mut visible, frame, &sky, &index, &casters, &mut scratch);
         }
 
-        // Point lights have already been extracted.
-        // The remaining work concerns directional shadows.
+        // ----------------------------------------------------
+        // Directional shadows
+        // ----------------------------------------------------
+
         if !sky.static_shadows || sun.elevation <= 0.0 {
             continue;
         }

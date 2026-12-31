@@ -14,12 +14,12 @@ use bevy::{
 };
 
 use crate::{
-    constants::{MASK, POINT_MAP},
+    constants::{MASK, POINT_MAP, TEXELS_PER_ATLAS_AXIS},
     resources::Frames,
     types::Pipelines,
 };
 
-/// Create a full-resolution lighting texture.
+/// Create a lighting texture.
 fn texture(device: &RenderDevice, size: UVec2, format: TextureFormat, label: &str) -> TextureView {
     device
         .create_texture(&TextureDescriptor {
@@ -39,7 +39,7 @@ fn texture(device: &RenderDevice, size: UVec2, format: TextureFormat, label: &st
         .create_view(&default())
 }
 
-/// Clear a colour attachment before rendering.
+/// Clear the destination before rendering.
 fn attachment(view: &TextureView) -> RenderPassColorAttachment<'_> {
     RenderPassColorAttachment {
         view,
@@ -52,8 +52,7 @@ fn attachment(view: &TextureView) -> RenderPassColorAttachment<'_> {
     }
 }
 
-/// Render directional shadows, point lights and
-/// final scene illumination.
+/// Render shadow masks, point lights and final illumination.
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn draw(
     view: ViewQuery<(&MainEntity, &ViewTarget, Option<&ResolvedCompositingSpace>)>,
@@ -69,7 +68,6 @@ pub(crate) fn draw(
         return;
     };
 
-    // Lighting calculations require linear colour space.
     if ResolvedCompositingSpace::space(space).is_some() {
         return;
     }
@@ -82,7 +80,10 @@ pub(crate) fn draw(
 
     let size = uvec2(main.width(), main.height());
 
-    // Allocate both textures on first use and resize.
+    // --------------------------------------------------------
+    // Prepare screen-space textures.
+    // --------------------------------------------------------
+
     if frame.targets.as_ref().is_none_or(|(old, _, _)| *old != size) {
         frame.targets = Some((
             size,
@@ -95,18 +96,32 @@ pub(crate) fn draw(
         return;
     };
 
-    // Upload this frame's geometry and lighting data.
+    // --------------------------------------------------------
+    // Prepare the fixed-resolution shadow atlas.
+    // --------------------------------------------------------
+
+    let has_shadows = !frame.atlas_vertices.is_empty();
+
+    let atlas: &TextureView = if has_shadows {
+        frame
+            .atlas
+            .get_or_insert_with(|| texture(&device, UVec2::splat(u32::from(TEXELS_PER_ATLAS_AXIS)), MASK, "lumen atlas"))
+    } else {
+        // All tile widths are zero.
+        // The shader will skip sampling.
+        mask
+    };
+
+    // --------------------------------------------------------
+    // Upload CPU buffers.
+    // --------------------------------------------------------
+
     frame.vertices.write_buffer(&device, &queue);
-
+    frame.atlas_vertices.write_buffer(&device, &queue);
     frame.points.write_buffer(&device, &queue);
-
     frame.params.write_buffer(&device, &queue);
 
     let Some(params) = frame.params.binding() else {
-        return;
-    };
-
-    let Ok(vertices) = u32::try_from(frame.vertices.len()) else {
         return;
     };
 
@@ -117,57 +132,65 @@ pub(crate) fn draw(
     let encoder = context.command_encoder();
 
     // --------------------------------------------------------
-    // Pass 1. Directional shadow opacity.
+    // Passes 1 and 2. Render both shadow masks.
     // --------------------------------------------------------
 
-    {
+    for (label, output, data, enabled) in [
+        ("lumen sun mask", mask, &frame.vertices, true),
+        ("lumen atlas", atlas, &frame.atlas_vertices, has_shadows),
+    ] {
+        if !enabled {
+            continue;
+        }
+
+        let Ok(count) = u32::try_from(data.len()) else {
+            return;
+        };
+
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
-            label: Some("lumen shadow mask"),
-
-            color_attachments: &[Some(attachment(mask))],
-
+            label: Some(label),
+            color_attachments: &[Some(attachment(output))],
             ..default()
         });
 
-        if vertices > 0
-            && let Some(buffer) = frame.vertices.buffer()
+        if count > 0
+            && let Some(buffer) = data.buffer()
         {
             pass.set_pipeline(&p.mask);
-
             pass.set_vertex_buffer(0, *buffer.slice(..));
-
-            pass.draw(0..vertices, 0..1);
+            pass.draw(0..count, 0..1);
         }
     }
 
     // --------------------------------------------------------
-    // Pass 2. Accumulate all visible point lights.
+    // Pass 3. Accumulate point light contributions.
     // --------------------------------------------------------
 
     {
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("lumen point lights"),
-
             color_attachments: &[Some(attachment(points))],
-
             ..default()
         });
 
         if instances > 0
             && let Some(buffer) = frame.points.buffer()
         {
+            let group = device.create_bind_group(
+                "lumen atlas",
+                &p.point_layout,
+                &BindGroupEntries::with_indices(((4, atlas), (5, &p.sampler))),
+            );
+
             pass.set_pipeline(&p.points);
-
+            pass.set_bind_group(0, &group, &[]);
             pass.set_vertex_buffer(0, *buffer.slice(..));
-
-            // Six vertices per light.
-            // All visible lights in one draw call.
             pass.draw(0..6, 0..instances);
         }
     }
 
     // --------------------------------------------------------
-    // Pass 3. Apply illumination to the scene.
+    // Pass 4. Apply illumination to the scene.
     // --------------------------------------------------------
 
     let post = target.post_process_write();
@@ -180,9 +203,7 @@ pub(crate) fn draw(
 
     let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
         label: Some("lumen composite"),
-
         color_attachments: &[Some(attachment(post.destination))],
-
         ..default()
     });
 

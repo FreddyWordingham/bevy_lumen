@@ -3,8 +3,9 @@ use bevy::{
     render::{
         render_resource::{
             BindGroupLayout, BlendComponent, BlendFactor, BlendOperation, BlendState, ColorTargetState, ColorWrites,
-            RawFragmentState, RawRenderPipelineDescriptor, RawVertexBufferLayout, RawVertexState, RenderPipeline,
-            ShaderModuleDescriptor, ShaderSource, TextureFormat, VertexAttribute, VertexFormat, VertexStepMode,
+            FilterMode, RawFragmentState, RawRenderPipelineDescriptor, RawVertexBufferLayout, RawVertexState, RenderPipeline,
+            Sampler, SamplerDescriptor, ShaderModuleDescriptor, ShaderSource, TextureFormat, VertexAttribute, VertexFormat,
+            VertexStepMode,
         },
         renderer::RenderDevice,
     },
@@ -18,7 +19,9 @@ pub(crate) struct Pipelines {
     pub(crate) mask: RenderPipeline,
     pub(crate) points: RenderPipeline,
     pub(crate) composite: RenderPipeline,
+    pub(crate) point_layout: BindGroupLayout,
     pub(crate) layout: BindGroupLayout,
+    pub(crate) sampler: Sampler,
 }
 
 impl Pipelines {
@@ -29,14 +32,13 @@ impl Pipelines {
             source: ShaderSource::Wgsl(include_str!("../shaders/lighting.wgsl").into()),
         });
 
-        // Construct a vertex attribute.
         let attr = |shader_location, offset, format| VertexAttribute {
             format,
             offset,
             shader_location,
         };
 
-        // Directional shadow vertices.
+        // Shared directional and point shadow vertices.
         let vertices = [Some(RawVertexBufferLayout {
             array_stride: 12,
 
@@ -45,9 +47,9 @@ impl Pipelines {
             attributes: &[attr(0, 0, VertexFormat::Float32x3)],
         })];
 
-        // Point light instances.
+        // Twelve f32 values per point light.
         let instances = [Some(RawVertexBufferLayout {
-            array_stride: 36,
+            array_stride: 48,
 
             step_mode: VertexStepMode::Instance,
 
@@ -56,11 +58,10 @@ impl Pipelines {
                 attr(1, 8, VertexFormat::Float32x2),
                 attr(2, 16, VertexFormat::Float32x2),
                 attr(3, 24, VertexFormat::Float32x3),
+                attr(4, 36, VertexFormat::Float32x3),
             ],
         })];
 
-        // Both blending modes use the full source
-        // and destination contributions.
         let blend = |operation| {
             let component = BlendComponent {
                 src_factor: BlendFactor::One,
@@ -74,7 +75,6 @@ impl Pipelines {
             })
         };
 
-        // Shared pipeline construction.
         let build = |vs, fs, output, buffers: &[Option<RawVertexBufferLayout<'_>>], blend| {
             device.create_render_pipeline(&RawRenderPipelineDescriptor {
                 label: Some(fs),
@@ -96,7 +96,9 @@ impl Pipelines {
 
                 fragment: Some(RawFragmentState {
                     module: &shader,
+
                     entry_point: Some(fs),
+
                     compilation_options: default(),
 
                     targets: &[Some(ColorTargetState {
@@ -124,13 +126,24 @@ impl Pipelines {
 
         let composite = build("fullscreen", "composite", format, &[], None);
 
+        let point_layout = points.get_bind_group_layout(0).into();
+
         let layout = composite.get_bind_group_layout(0).into();
+
+        let sampler = device.create_sampler(&SamplerDescriptor {
+            mag_filter: FilterMode::Linear,
+            min_filter: FilterMode::Linear,
+
+            ..default()
+        });
 
         Self {
             mask,
             points,
             composite,
+            point_layout,
             layout,
+            sampler,
         }
     }
 }

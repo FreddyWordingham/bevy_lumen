@@ -5,21 +5,29 @@ use bevy::{
 
 /// Reusable CPU and GPU resources for one camera.
 pub(crate) struct Frame {
+    /// Directional shadow triangles.
     pub(crate) vertices: RawBufferVec<[f32; 3]>,
+    /// Point shadow triangles in atlas clip space.
+    pub(crate) atlas_vertices: RawBufferVec<[f32; 3]>,
+    /// Ambient and directional lighting parameters.
     pub(crate) params: RawBufferVec<[f32; 4]>,
-    /// Clip-space centre, X and Y radius vectors, linear RGB.
-    pub(crate) points: RawBufferVec<[f32; 9]>,
-    /// Target size, directional shadow mask and point-light map.
+    /// Centre, two radius vectors, RGB, tile origin and tile width.
+    pub(crate) points: RawBufferVec<[f32; 12]>,
+    /// Camera dimensions, sunlight mask and point light map.
     pub(crate) targets: Option<(UVec2, TextureView, TextureView)>,
+    /// Fixed resolution, independent of camera size.
+    pub(crate) atlas: Option<TextureView>,
 }
 
 impl Default for Frame {
     fn default() -> Self {
         Self {
             vertices: RawBufferVec::new(BufferUsages::VERTEX),
+            atlas_vertices: RawBufferVec::new(BufferUsages::VERTEX),
             params: RawBufferVec::new(BufferUsages::UNIFORM),
             points: RawBufferVec::new(BufferUsages::VERTEX),
             targets: None,
+            atlas: None,
         }
     }
 }
