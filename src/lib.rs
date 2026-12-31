@@ -2,6 +2,7 @@
 //! The game supplies time in fractional cycles and can resample with [`Lighting::set_time`].
 
 mod components;
+mod constants;
 mod errors;
 mod plugin;
 mod resources;

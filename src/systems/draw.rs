@@ -13,10 +13,7 @@ use bevy::{
     },
 };
 
-use crate::{resources::Frames, types::Pipelines};
-
-/// One byte of shadow opacity per pixel.
-const MASK: TextureFormat = TextureFormat::R8Unorm;
+use crate::{constants::MASK, resources::Frames, types::Pipelines};
 
 /// Create a full-resolution shadow texture.
 fn mask_texture(device: &RenderDevice, size: UVec2) -> TextureView {

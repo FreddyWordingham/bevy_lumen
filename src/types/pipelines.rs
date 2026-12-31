@@ -10,8 +10,7 @@ use bevy::{
     },
 };
 
-/// One byte of shadow opacity per pixel.
-const MASK: TextureFormat = TextureFormat::R8Unorm;
+use crate::constants::MASK;
 
 /// GPU pipelines shared by cameras using the same main texture format.
 pub(crate) struct Pipelines {
