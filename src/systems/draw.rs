@@ -13,13 +13,17 @@ use bevy::{
     },
 };
 
-use crate::{constants::MASK, resources::Frames, types::Pipelines};
+use crate::{
+    constants::{MASK, POINT_MAP},
+    resources::Frames,
+    types::Pipelines,
+};
 
-/// Create a full-resolution shadow texture.
-fn mask_texture(device: &RenderDevice, size: UVec2) -> TextureView {
+/// Create a full-resolution lighting texture.
+fn texture(device: &RenderDevice, size: UVec2, format: TextureFormat, label: &str) -> TextureView {
     device
         .create_texture(&TextureDescriptor {
-            label: Some("lumen sun mask"),
+            label: Some(label),
             size: Extent3d {
                 width: size.x,
                 height: size.y,
@@ -28,15 +32,14 @@ fn mask_texture(device: &RenderDevice, size: UVec2) -> TextureView {
             mip_level_count: 1,
             sample_count: 1,
             dimension: TextureDimension::D2,
-            format: MASK,
+            format,
             usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         })
         .create_view(&default())
 }
 
-/// Create a colour attachment that clears its
-/// destination before drawing.
+/// Clear a colour attachment before rendering.
 fn attachment(view: &TextureView) -> RenderPassColorAttachment<'_> {
     RenderPassColorAttachment {
         view,
@@ -49,7 +52,8 @@ fn attachment(view: &TextureView) -> RenderPassColorAttachment<'_> {
     }
 }
 
-/// Render the sun mask and apply directional lighting.
+/// Render directional shadows, point lights and
+/// final scene illumination.
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn draw(
     view: ViewQuery<(&MainEntity, &ViewTarget, Option<&ResolvedCompositingSpace>)>,
@@ -65,40 +69,57 @@ pub(crate) fn draw(
         return;
     };
 
-    // This shader expects a linear composition space.
+    // Lighting calculations require linear colour space.
     if ResolvedCompositingSpace::space(space).is_some() {
         return;
     }
 
     let format = target.main_texture_format();
-    let p = pipelines.entry(format).or_insert_with(|| Pipelines::new(&device, format));
-    let texture = target.main_texture();
-    let size = uvec2(texture.width(), texture.height());
 
-    // Allocate on first use and when the target resizes.
-    if frame.mask.as_ref().is_none_or(|(old, _)| *old != size) {
-        frame.mask = Some((size, mask_texture(&device, size)));
+    let p = pipelines.entry(format).or_insert_with(|| Pipelines::new(&device, format));
+
+    let main = target.main_texture();
+
+    let size = uvec2(main.width(), main.height());
+
+    // Allocate both textures on first use and resize.
+    if frame.targets.as_ref().is_none_or(|(old, _, _)| *old != size) {
+        frame.targets = Some((
+            size,
+            texture(&device, size, MASK, "lumen sun mask"),
+            texture(&device, size, POINT_MAP, "lumen point map"),
+        ));
     }
 
-    let Some((_, mask)) = &frame.mask else {
+    let Some((_, mask, points)) = &frame.targets else {
         return;
     };
 
-    // Upload the current geometry and lighting values.
+    // Upload this frame's geometry and lighting data.
     frame.vertices.write_buffer(&device, &queue);
+
+    frame.points.write_buffer(&device, &queue);
+
     frame.params.write_buffer(&device, &queue);
 
     let Some(params) = frame.params.binding() else {
         return;
     };
 
-    let Ok(count) = u32::try_from(frame.vertices.len()) else {
+    let Ok(vertices) = u32::try_from(frame.vertices.len()) else {
+        return;
+    };
+
+    let Ok(instances) = u32::try_from(frame.points.len()) else {
         return;
     };
 
     let encoder = context.command_encoder();
 
-    // Pass 1. Render directional shadow opacity.
+    // --------------------------------------------------------
+    // Pass 1. Directional shadow opacity.
+    // --------------------------------------------------------
+
     {
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("lumen shadow mask"),
@@ -108,24 +129,53 @@ pub(crate) fn draw(
             ..default()
         });
 
-        if count > 0
+        if vertices > 0
             && let Some(buffer) = frame.vertices.buffer()
         {
             pass.set_pipeline(&p.mask);
 
             pass.set_vertex_buffer(0, *buffer.slice(..));
 
-            pass.draw(0..count, 0..1);
+            pass.draw(0..vertices, 0..1);
         }
     }
 
-    // Pass 2. Apply illumination to the scene.
+    // --------------------------------------------------------
+    // Pass 2. Accumulate all visible point lights.
+    // --------------------------------------------------------
+
+    {
+        let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
+            label: Some("lumen point lights"),
+
+            color_attachments: &[Some(attachment(points))],
+
+            ..default()
+        });
+
+        if instances > 0
+            && let Some(buffer) = frame.points.buffer()
+        {
+            pass.set_pipeline(&p.points);
+
+            pass.set_vertex_buffer(0, *buffer.slice(..));
+
+            // Six vertices per light.
+            // All visible lights in one draw call.
+            pass.draw(0..6, 0..instances);
+        }
+    }
+
+    // --------------------------------------------------------
+    // Pass 3. Apply illumination to the scene.
+    // --------------------------------------------------------
+
     let post = target.post_process_write();
 
     let group = device.create_bind_group(
-        "lumen sunlight",
+        "lumen lighting",
         &p.layout,
-        &BindGroupEntries::sequential((post.source, mask, params)),
+        &BindGroupEntries::sequential((post.source, mask, params, points)),
     );
 
     let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {

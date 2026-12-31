@@ -7,7 +7,10 @@ use bevy::{
 pub(crate) struct Frame {
     pub(crate) vertices: RawBufferVec<[f32; 3]>,
     pub(crate) params: RawBufferVec<[f32; 4]>,
-    pub(crate) mask: Option<(UVec2, TextureView)>,
+    /// Clip-space centre, X and Y radius vectors, linear RGB.
+    pub(crate) points: RawBufferVec<[f32; 9]>,
+    /// Target size, directional shadow mask and point-light map.
+    pub(crate) targets: Option<(UVec2, TextureView, TextureView)>,
 }
 
 impl Default for Frame {
@@ -15,7 +18,8 @@ impl Default for Frame {
         Self {
             vertices: RawBufferVec::new(BufferUsages::VERTEX),
             params: RawBufferVec::new(BufferUsages::UNIFORM),
-            mask: None,
+            points: RawBufferVec::new(BufferUsages::VERTEX),
+            targets: None,
         }
     }
 }

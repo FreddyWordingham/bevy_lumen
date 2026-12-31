@@ -49,3 +49,7 @@ required-features = ["visualizer"]
 [[example]]
 name = "sunlight"
 required-features = ["visualizer"]
+
+[[example]]
+name = "point_lights"
+required-features = ["visualizer"]

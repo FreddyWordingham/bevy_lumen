@@ -1,0 +1,114 @@
+// ------------------------------------------------------------
+// Directional shadow mask
+// ------------------------------------------------------------
+
+struct MaskVertex {
+    @builtin(position) position: vec4f,
+    @location(0) opacity: f32,
+}
+
+@vertex
+fn mask_vertex(@location(0) v: vec3f) -> MaskVertex {
+    return MaskVertex(vec4f(v.xy, 0, 1), v.z);
+}
+
+@fragment
+fn mask_fragment(v: MaskVertex) -> @location(0) f32 {
+    return v.opacity;
+}
+
+// ------------------------------------------------------------
+// Point lights
+// ------------------------------------------------------------
+
+struct PointVertex {
+    @builtin(position) position: vec4f,
+    @location(0) local: vec2f,
+    @location(1) rgb: vec3f,
+}
+
+@vertex
+fn point_vertex(
+    @builtin(vertex_index) i: u32,
+    @location(0) center: vec2f,
+    @location(1) axis_x: vec2f,
+    @location(2) axis_y: vec2f,
+    @location(3) rgb: vec3f,
+) -> PointVertex {
+    let corners = array(
+            vec2f(-1, -1),
+            vec2f(1, -1),
+            vec2f(1, 1),
+            vec2f(-1, -1),
+            vec2f(1, 1),
+            vec2f(-1, 1),
+        );
+
+    let uv = corners[i];
+
+    let pos = center + axis_x * uv.x + axis_y * uv.y;
+
+    return PointVertex(vec4f(pos, 0, 1), uv, rgb);
+}
+
+@fragment
+fn point_fragment(v: PointVertex) -> @location(0) vec4f {
+    let q = dot(v.local, v.local);
+
+    // Outside the circular area of influence.
+    if q >= 1.0 {
+        discard;
+    }
+
+    let weight = (1.0 - q) * (1.0 - q) / (1.0 + 3.2 * q);
+
+    return vec4f(v.rgb * weight, 0.0);
+}
+
+// ------------------------------------------------------------
+// Lighting composition
+// ------------------------------------------------------------
+
+struct Sun {
+    ambient: vec4f,
+    direct: vec4f,
+}
+
+@group(0) @binding(0)
+var scene: texture_2d<f32>;
+
+@group(0) @binding(1)
+var mask: texture_2d<f32>;
+
+@group(0) @binding(2)
+var<uniform> sun: Sun;
+
+@group(0) @binding(3)
+var points: texture_2d<f32>;
+
+@vertex
+fn fullscreen(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    let corners = array(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));
+
+    return vec4f(corners[i], 0, 1);
+}
+
+@fragment
+fn composite(@builtin(position) pos: vec4f) -> @location(0) vec4f {
+    let pixel = vec2i(pos.xy);
+
+    let blocked = textureLoad(mask, pixel, 0).r;
+
+    // Directional shadow debugging.
+    if sun.ambient.w > 0.5 {
+        return vec4f(vec3f(blocked), 1);
+    }
+
+    let base = textureLoad(scene, pixel, 0);
+
+    let local = textureLoad(points, pixel, 0).rgb;
+
+    let light = sun.ambient.rgb + (1.0 - blocked) * sun.direct.rgb + local;
+
+    return vec4f(base.rgb * light, base.a);
+}
