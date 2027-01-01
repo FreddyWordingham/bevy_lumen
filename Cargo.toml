@@ -76,3 +76,7 @@ required-features = ["visualizer"]
 [[example]]
 name = "roofs"
 required-features = ["visualizer"]
+
+[[example]]
+name = "light_index"
+required-features = ["visualizer"]

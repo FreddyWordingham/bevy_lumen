@@ -1,5 +1,3 @@
-use std::f32::consts::TAU;
-
 use bevy::prelude::*;
 
 use crate::types::{OccluderShape, ShadowFootprint, ShadowMobility};

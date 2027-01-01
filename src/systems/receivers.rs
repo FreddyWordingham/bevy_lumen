@@ -9,7 +9,7 @@ use bevy::{
 use crate::{
     components::{Emissive, LightAnchor, ShadowCaster, ShadowOwner, ShadowReceiver},
     resources::{Lighting, RoofIndex, ShadowIndex},
-    types::{ReceiverBatch, ShadowMobility, Source},
+    types::{LightIndex, ReceiverBatch, ShadowMobility, Source},
 };
 
 type Visual = (
@@ -97,13 +97,16 @@ impl Receivers<'_, '_> {
         area: Rect,
         mode: ShadowReceiver,
         height: f32,
-        highest_lamp: f32,
+        lights: &LightIndex,
     ) {
         let shadows = sky.static_shadows && mode != ShadowReceiver::NoShadows;
 
         let sun = sky.directional_light;
 
-        // Directional sunlight.
+        // ------------------------------------------------
+        // Directional sunlight
+        // ------------------------------------------------
+
         if sun.elevation > 0.0 && sun.azimuth.is_finite() {
             let cap = sky.shadow_limit();
 
@@ -124,34 +127,39 @@ impl Receivers<'_, '_> {
             self.source(batch, index, owner, region, source, sky.dynamic_shadows);
         }
 
-        // A top face cannot receive light from any lower emitter.
-        // Keep sunlight above this early return.
-        if matches!(mode, ShadowReceiver::Top { .. }) && highest_lamp < height {
-            return;
-        }
+        // ------------------------------------------------
+        // Point lights
+        // ------------------------------------------------
 
-        // Accepted point lights.
-        for i in 0..batch.lamps.len() {
+        // Only upward-facing surfaces reject lamps
+        // underneath them.
+        let min_z = if matches!(mode, ShadowReceiver::Top { .. }) {
+            height
+        } else {
+            f32::NEG_INFINITY
+        };
+
+        lights.visit(area, min_z, |i| {
             let mut lamp = batch.lamps[i];
+
+            // Individual height rejection.
+            if lamp.xyz.z < min_z {
+                return;
+            }
 
             let pos = lamp.xyz.xy();
 
             let nearest = pos.clamp(area.min, area.max);
 
+            // Exact circle-versus-rectangle test.
             if pos.distance_squared(nearest) >= lamp.radius * lamp.radius {
-                continue;
-            }
-
-            // Upward-facing surfaces cannot be
-            // illuminated from underneath.
-            if matches!(mode, ShadowReceiver::Top { .. }) && lamp.xyz.z < height {
-                continue;
+                return;
             }
 
             lamp.shadows &= shadows;
 
             self.source(batch, index, owner, area.union_point(pos), lamp, sky.dynamic_shadows);
-        }
+        });
     }
 
     fn region(&self, sprite: &Sprite) -> Option<(Vec2, Vec2, Vec2)> {
@@ -196,6 +204,7 @@ impl Receivers<'_, '_> {
         sky: &Lighting,
         index: &ShadowIndex,
         roofs: &RoofIndex,
+        lights: &mut LightIndex,
     ) {
         if !batch.enabled {
             return;
@@ -211,7 +220,8 @@ impl Receivers<'_, '_> {
             }
         }
 
-        let highest_lamp = batch.lamps.iter().map(|lamp| lamp.xyz.z).fold(f32::NEG_INFINITY, f32::max);
+        // Build the point light index for this camera.
+        lights.rebuild(&batch.lamps, bounds, batch.order.len());
 
         // Draw lower sprites first.
         batch.order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
@@ -283,7 +293,7 @@ impl Receivers<'_, '_> {
             // A negative strength identifies an ordinary receiver.
             let strength = emission.copied().map_or_else(
                 || {
-                    self.lighting(batch, index, sky, self.owner(id), area, mode, height, highest_lamp);
+                    self.lighting(batch, index, sky, self.owner(id), area, mode, height, lights);
                     -1.0
                 },
                 Emissive::strength,

@@ -4,7 +4,7 @@ use crate::{
     components::{LumenCamera, PointLight, ShadowAtlasSettings, ShadowCaster, ShadowPriority},
     resources::{Frames, Lighting, RoofIndex, ShadowIndex},
     systems::Receivers,
-    types::{Candidate, Frame, ShadowMesh},
+    types::{Candidate, Frame, LightIndex, ShadowMesh},
     utils::atlas,
 };
 
@@ -185,31 +185,32 @@ fn pack_lights(
 
 #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 pub(crate) fn extract(
-    cameras: Extract<Query<CameraData, With<Camera2d>>>,
-    sky: Extract<Res<Lighting>>,
-    index: Extract<Res<ShadowIndex>>,
-    roofs: Extract<Res<RoofIndex>>,
-    casters: Extract<Query<&ShadowCaster>>,
-    lights: Extract<Query<LightData>>,
     receivers: Extract<Receivers>,
+    lighting: Extract<Res<Lighting>>,
+    shadow_index: Extract<Res<ShadowIndex>>,
+    roof_index: Extract<Res<RoofIndex>>,
+    camera_q: Extract<Query<CameraData, With<Camera2d>>>,
+    shadow_caster_q: Extract<Query<&ShadowCaster>>,
+    light_data_q: Extract<Query<LightData>>,
     mut frames: ResMut<Frames>,
     mut scratch: Local<ShadowMesh>,
     mut visible: Local<Vec<Candidate>>,
+    mut light_index: Local<LightIndex>,
 ) {
     // Release resources belonging to removed cameras.
-    frames.0.retain(|&id, _| sky.enabled && cameras.contains(id));
+    frames.0.retain(|&id, _| lighting.enabled && camera_q.contains(id));
 
-    if !sky.enabled {
+    if !lighting.enabled {
         return;
     }
 
-    let sun = &sky.directional_light;
+    let sun = &lighting.directional_light;
 
-    let cap = sky.shadow_limit();
+    let cap = lighting.shadow_limit();
 
     let direct = if sun.elevation > 0.0 { sun.radiance } else { Vec3::ZERO };
 
-    for (id, camera, projection, transform, options, settings, layers) in &cameras {
+    for (id, camera, projection, transform, options, settings, layers) in &camera_q {
         let (Projection::Orthographic(_), Some((clip, bounds)), Some(size)) =
             (projection, mapping(camera, transform), camera.physical_target_size())
         else {
@@ -228,16 +229,16 @@ pub(crate) fn extract(
 
         frame.receivers.reset(!options.show_mask && !receivers.sprites.is_empty());
 
-        let ambient = sky.outdoor_ambient.extend(f32::from(options.show_mask));
+        let ambient = lighting.outdoor_ambient.extend(f32::from(options.show_mask));
 
         frame.params.push(ambient.to_array());
 
         frame.params.push(direct.extend(0.0).to_array());
-        frame.params.push(sky.indoor_ambient.extend(0.0).to_array());
+        frame.params.push(lighting.indoor_ambient.extend(0.0).to_array());
 
         // Roof coverage also applies at night and with cast shadows disabled.
         if !options.show_mask {
-            roofs.visit(bounds, |v, coverage| {
+            roof_index.visit(bounds, |v, coverage| {
                 let a = clip.transform_point2(v[0]);
                 for edge in v[1..].windows(2) {
                     let b = clip.transform_point2(edge[0]);
@@ -259,14 +260,14 @@ pub(crate) fn extract(
 
         visible.clear();
 
-        if !options.show_mask && sky.point_light_scale > 0.0 {
+        if !options.show_mask && lighting.point_light_scale > 0.0 {
             let diameter = atlas::unit_diameter(clip, size);
 
-            for (id, light, transform, priority) in &lights {
+            for (id, light, transform, priority) in &light_data_q {
                 let pos = transform.translation().xy();
 
-                if let Some(instance) = point_instance(light, pos, sky.point_light_scale, clip, bounds) {
-                    if !sky.static_shadows || !light.shadows || !light.height.is_finite() || light.height <= 0.0 {
+                if let Some(instance) = point_instance(light, pos, lighting.point_light_scale, clip, bounds) {
+                    if !lighting.static_shadows || !light.shadows || !light.height.is_finite() || light.height <= 0.0 {
                         frame.receivers.lamp(light, pos, instance);
                         frame.points.push(instance);
                         continue;
@@ -288,28 +289,37 @@ pub(crate) fn extract(
             }
         }
 
-        pack_lights(&mut visible, frame, &sky, &index, &casters, &mut scratch, settings);
+        pack_lights(
+            &mut visible,
+            frame,
+            &lighting,
+            &shadow_index,
+            &shadow_caster_q,
+            &mut scratch,
+            settings,
+        );
 
         receivers.prepare(
             &mut frame.receivers,
             clip,
             bounds,
             layers.unwrap_or_default(),
-            &sky,
-            &index,
-            &roofs,
+            &lighting,
+            &shadow_index,
+            &roof_index,
+            &mut light_index,
         );
 
         // ------------------------------------------------
         // Directional shadows
         // ------------------------------------------------
 
-        if !sky.static_shadows || sun.elevation <= 0.0 {
+        if !lighting.static_shadows || sun.elevation <= 0.0 {
             continue;
         }
 
-        index.visit_directional(sun, bounds, cap, sky.dynamic_shadows, |entity, fp| {
-            let Ok(caster) = casters.get(entity) else {
+        shadow_index.visit_directional(sun, bounds, cap, lighting.dynamic_shadows, |entity, fp| {
+            let Ok(caster) = shadow_caster_q.get(entity) else {
                 return;
             };
 
