@@ -100,3 +100,16 @@ required-features = ["visualizer"]
 [[example]]
 name = "atlas_overflow"
 required-features = ["visualizer"]
+
+[[example]]
+name = "benchmark"
+required-features = ["visualizer"]
+
+[[bench]]
+name = "grid"
+harness = false
+
+[[bench]]
+name = "lighting"
+harness = false
+required-features = ["visualizer"]
