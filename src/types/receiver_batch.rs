@@ -1,5 +1,8 @@
+use std::{hash::Hash, ops::Range};
+
 use bevy::{
     ecs::entity::EntityHashMap,
+    platform::collections::HashMap,
     prelude::*,
     render::{
         render_asset::RenderAssets,
@@ -94,27 +97,23 @@ impl ReceiverBatch {
     pub(crate) fn accumulate(
         &self,
         encoder: &mut CommandEncoder,
-
         output: RenderPassColorAttachment<'_>,
-
         correction: Option<RenderPassColorAttachment<'_>>,
-
         ground: (&TextureView, &BindingResource<'_>, &TextureView),
-
         atlas: &TextureView,
-
         lights: &RawBufferVec<[f32; 12]>,
         roofs: &RawBufferVec<[f32; 3]>,
-
         device: &RenderDevice,
-
         gpu: &RenderAssets<GpuImage>,
-
         p: &Pipelines,
     ) {
         let Ok(instances) = u32::try_from(lights.len()) else {
             return;
         };
+
+        // ------------------------------------------------
+        // Point light accumulation
+        // ------------------------------------------------
 
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("lumen point lights"),
@@ -124,17 +123,25 @@ impl ReceiverBatch {
             ..default()
         });
 
-        // Alpha starts at zero. Overlapping roof polygons take the maximum.
+        // ------------------------------------------------
+        // Roof coverage
+        // ------------------------------------------------
+
         if let Ok(count) = u32::try_from(roofs.len())
             && count > 0
             && let Some(buffer) = roofs.buffer()
         {
             pass.set_pipeline(&p.roof);
+
             pass.set_vertex_buffer(0, *buffer.slice(..));
+
             pass.draw(0..count, 0..1);
         }
 
-        // Point fragments add RGB and zero alpha.
+        // ------------------------------------------------
+        // Point lights
+        // ------------------------------------------------
+
         if instances > 0
             && let Some(buffer) = lights.buffer()
         {
@@ -153,27 +160,47 @@ impl ReceiverBatch {
             pass.draw(0..6, 0..instances);
         }
 
-        // The correction pass samples the completed point and roof map.
+        // The correction pass samples the completed
+        // point and roof map.
         drop(pass);
+
+        // ------------------------------------------------
+        // Receiver correction pass
+        // ------------------------------------------------
+
         let (Some(output), Some((pipeline, layout))) = (correction, &p.mixed) else {
             return;
         };
 
         let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
             label: Some("lumen sprite corrections"),
+
             color_attachments: &[Some(output)],
+
             ..default()
         });
+
         pass.set_pipeline(pipeline);
+
         pass.set_vertex_buffer(0, *self.quads.buffer().unwrap().slice(..));
 
         let (mask, params, points) = ground;
-        let mut start = 0;
 
-        for group in self.images.chunk_by(|a, b| a == b) {
-            let end = start + u32::try_from(group.len()).unwrap();
-            if let Some(image) = gpu.get(group[0]) {
-                let bindings = device.create_bind_group(
+        // ------------------------------------------------
+        // Receiver texture batching
+        // ------------------------------------------------
+
+        let mut created = 0_u32;
+
+        let mut draws = 0_u32;
+
+        draw_runs(
+            &self.images,
+            // Resolve each distinct image once.
+            |id| {
+                let image = gpu.get(id)?;
+
+                let group = device.create_bind_group(
                     "lumen mixed sprites",
                     layout,
                     &BindGroupEntries::with_indices((
@@ -182,14 +209,78 @@ impl ReceiverBatch {
                         (3, points),
                         (6, &image.texture_view),
                         (7, &image.sampler),
-                        (8, self.rays.binding().unwrap()),
-                        (9, self.planes.binding().unwrap()),
+                        (8, self.rays.binding()?),
+                        (9, self.planes.binding()?),
                     )),
                 );
-                pass.set_bind_group(0, &bindings, &[]);
-                pass.draw(0..6, start..end);
+
+                created += 1;
+
+                Some(group)
+            },
+            // Draw each consecutive image run.
+            |bindings, instances| {
+                pass.set_bind_group(0, bindings, &[]);
+
+                pass.draw(0..6, instances);
+
+                draws += 1;
+            },
+        );
+
+        // ------------------------------------------------
+        // Optional diagnostic logging
+        // ------------------------------------------------
+
+        trace!(
+            target: "bevy_lumen::batching",
+            "receivers={} bind_groups={created} draws={draws}",
+            self.images.len()
+        );
+    }
+}
+
+/// Preserve transparency order and resolve each image once per pass.
+///
+/// Missing images still occupy their original instance ranges.
+fn draw_runs<K: Copy + Eq + Hash, B>(
+    images: &[K],
+
+    mut resolve: impl FnMut(K) -> Option<B>,
+
+    mut draw: impl FnMut(&B, Range<u32>),
+) {
+    let mut cache = HashMap::<K, Option<B>>::default();
+
+    let mut start = 0_u32;
+
+    for run in images.chunk_by(|a, b| a == b) {
+        let Ok(end) = u32::try_from(start as usize + run.len()) else {
+            return;
+        };
+
+        let id = run[0];
+
+        // --------------------------------------------
+        // Single-image fast path
+        // --------------------------------------------
+
+        if run.len() == images.len() {
+            if let Some(group) = resolve(id) {
+                draw(&group, start..end);
             }
-            start = end;
+
+            return;
         }
+
+        // --------------------------------------------
+        // Resolve and reuse bindings
+        // --------------------------------------------
+
+        if let Some(group) = cache.entry(id).or_insert_with(|| resolve(id)) {
+            draw(group, start..end);
+        }
+
+        start = end;
     }
 }

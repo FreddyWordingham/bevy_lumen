@@ -84,3 +84,7 @@ required-features = ["visualizer"]
 [[example]]
 name = "offscreen_anchor"
 required-features = ["visualizer"]
+
+[[example]]
+name = "receiver_batching"
+required-features = ["visualizer"]
