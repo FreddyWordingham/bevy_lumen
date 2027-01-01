@@ -28,14 +28,17 @@ pub struct Roof {
 }
 
 impl Roof {
+    /// Create a roof with full coverage.
     #[must_use]
     pub const fn new(shape: OccluderShape) -> Self {
         Self { shape, coverage: 1.0 }
     }
 
+    /// Set coverage, where zero is open and one is fully covered.
     #[must_use]
     pub const fn with_coverage(mut self, coverage: f32) -> Self {
         self.coverage = coverage;
+
         self
     }
 }

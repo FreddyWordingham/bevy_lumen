@@ -1,5 +1,9 @@
 use bevy::prelude::*;
 
+/// A radial light centred at the entity's world XY position.
+///
+/// Height is measured from the ground, independently of sprite sorting on Z.
+/// Add [`crate::GridLight`] to opt into gameplay illumination.
 #[derive(Component, Clone, Copy, Debug)]
 #[require(Transform)]
 pub struct PointLight {
@@ -20,10 +24,11 @@ impl PointLight {
     pub const MAX_RADIUS: f32 = 2048.0;
 
     /// Create a shadowed lamp with a given radius in metres and linear colour.
+    #[must_use]
     pub fn new(radius: f32, color: LinearRgba) -> Self {
         Self {
-            radius,
             color,
+            radius,
             ..Self::default()
         }
     }

@@ -15,12 +15,18 @@ pub enum ShadowReceiver {
     /// A two-sided surface.
     ///
     /// Lights above and below it can contribute.
-    Elevated { height: f32 },
+    Elevated {
+        /// Elevation in metres above the ground.
+        height: f32,
+    },
 
     /// A horizontal top face.
     ///
     /// Ignore lamps below the surface.
-    Top { height: f32 },
+    Top {
+        /// Elevation in metres above the ground.
+        height: f32,
+    },
 
     /// Receive light and falloff without any cast shadows.
     NoShadows,

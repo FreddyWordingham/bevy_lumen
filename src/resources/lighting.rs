@@ -42,7 +42,7 @@ impl Lighting {
         self.max_shadow_length.clamp(0.0, Self::MAX_SHADOW_LENGTH)
     }
 
-    /// Displacement toward the sun for `simulation::IlluminationGrid::set_daylight`.
+    /// Displacement toward the sun for [`crate::IlluminationGrid::set_daylight`].
     ///
     /// Choose a representative blocker height in metres.
     /// One tile equals one metre.

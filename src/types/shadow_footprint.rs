@@ -9,6 +9,18 @@ pub struct ShadowFootprint {
 }
 
 impl ShadowFootprint {
+    /// Bottom elevation in metres above the ground.
+    #[must_use]
+    pub const fn base_height(&self) -> f32 {
+        self.base
+    }
+
+    /// Top elevation in metres above the ground.
+    #[must_use]
+    pub const fn top_height(&self) -> f32 {
+        self.top
+    }
+
     /// The counterclockwise vertices of the footprint.
     #[must_use]
     pub fn vertices(&self) -> &[Vec2] {

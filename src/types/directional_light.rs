@@ -2,6 +2,7 @@ use std::f32::consts::FRAC_PI_2;
 
 use bevy::prelude::*;
 
+/// The sun direction and linear radiance sampled by [`crate::Lighting`].
 #[derive(Clone, Copy, Debug)]
 pub struct DirectionalLight {
     /// Radians, counterclockwise from +X towards the light source.
@@ -20,6 +21,7 @@ impl DirectionalLight {
 
     /// Ground displacement of a shadow tip for a blocker of the given height.
     /// A sun at or below the horizon has zero displacement.
+    #[must_use]
     pub fn shadow_offset(self, height: f32, cap: f32) -> Vec2 {
         if self.elevation <= 0.0 {
             return Vec2::ZERO;

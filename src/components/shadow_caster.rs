@@ -33,12 +33,16 @@ impl ShadowCaster {
         }
     }
 
+    /// Set the bottom elevation in metres without changing the top elevation.
     #[must_use]
     pub const fn with_base_height(mut self, base_height: f32) -> Self {
         self.base_height = base_height;
         self
     }
 
+    /// Set opacity.
+    ///
+    /// Rendering clamps finite values to zero through one.
     #[must_use]
     pub const fn with_opacity(mut self, opacity: f32) -> Self {
         self.opacity = opacity;

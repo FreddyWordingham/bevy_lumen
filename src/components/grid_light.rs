@@ -1,6 +1,11 @@
 use bevy::prelude::*;
 
 /// Opt a point light into gameplay illumination.
+///
+/// IDs must be unique within a grid, including manually managed lights.
+///
+/// Duplicate ECS IDs are suppressed.
+/// A manual light already using an ID retains it when a tagged lamp first appears.
 #[derive(Component, Clone, Copy, Debug)]
 pub struct GridLight {
     /// Stable simulation identifier.
@@ -8,7 +13,7 @@ pub struct GridLight {
 
     /// Explicit gameplay power.
     ///
-    /// None follows the PointLight intensity.
+    /// `None` follows raw [`crate::PointLight::intensity`], independent of colour and sky multipliers.
     pub power: Option<f32>,
 }
 

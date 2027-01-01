@@ -1,5 +1,5 @@
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashSet},
     mem,
 };
 
@@ -140,40 +140,60 @@ pub struct IlluminationGrid {
 
     lights: BTreeMap<u32, Cache>,
     dirty_lights: BTreeSet<u32>,
+    // IDs owned by ECS synchronisation for this grid only.
+    pub(crate) synced: HashSet<u32>,
 }
 
 impl IlluminationGrid {
     /// Construct a grid starting at its south-west cell.
+    /// Use [`Self::try_new`] for dimensions loaded from a map.
     ///
     /// # Panics
     ///
-    /// Panics for zero dimensions, overflowing bounds, or a map too large to allocate.
+    /// Panics if [`Self::try_new`] returns an error.
     #[must_use]
     pub fn new(origin: IVec2, size: UVec2) -> Self {
-        assert!(size.min_element() > 0 && i32::try_from(size.max_element()).is_ok());
+        Self::try_new(origin, size).expect("could not create illumination grid")
+    }
 
-        let count = size.x.checked_mul(size.y).expect("too many cells") as usize;
+    /// Create a grid with inclusive bounds from `origin` through `origin + size - 1`.
+    ///
+    /// # Errors
+    ///
+    /// [`LightGridError::InvalidBounds`] indicates an empty axis, an axis larger
+    /// than `i32::MAX`, more than `u32::MAX` cells or unrepresentable coordinates.
+    /// [`LightGridError::AllocationFailed`] indicates a failed initial reservation.
+    pub fn try_new(origin: IVec2, size: UVec2) -> Result<Self, LightGridError> {
+        use LightGridError::{AllocationFailed, InvalidBounds};
 
-        let max = origin.checked_add(size.as_ivec2() - IVec2::ONE).expect("bad bounds");
+        if size.min_element() == 0 || i32::try_from(size.max_element()).is_err() {
+            return Err(InvalidBounds);
+        }
+        let count = size.x.checked_mul(size.y).ok_or(InvalidBounds)? as usize;
+        let max = origin.checked_add(size.as_ivec2() - IVec2::ONE).ok_or(InvalidBounds)?;
 
-        Self {
+        let mut exposure = Vec::new();
+        let mut totals = Vec::new();
+        exposure.try_reserve_exact(count).map_err(|_| AllocationFailed)?;
+        totals.try_reserve_exact(count).map_err(|_| AllocationFailed)?;
+        exposure.resize(count, Exposure::Open);
+        totals.resize(count, 0);
+
+        Ok(Self {
             min: origin,
             max,
             size,
-
-            exposure: vec![Exposure::Open; count],
-            totals: vec![0; count],
-
+            exposure,
+            totals,
             sky: default(),
             next_sky: default(),
             build: default(),
-
             full_sky: true,
             dirty_sky: default(),
-
             lights: default(),
             dirty_lights: default(),
-        }
+            synced: default(),
+        })
     }
 
     /// Convert world cell coordinates to a linear index.
@@ -187,7 +207,7 @@ impl IlluminationGrid {
         Some(q.y * self.size.x + q.x)
     }
 
-    /// Read the last committed illumination of a cell.
+    /// Read the last committed illumination, or `None` outside the grid.
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
     pub fn sample(&self, p: IVec2) -> Option<CellLight> {
@@ -207,7 +227,7 @@ impl IlluminationGrid {
         })
     }
 
-    /// Read total illumination at a cell.
+    /// Read committed total illumination, or `None` outside the grid.
     #[must_use]
     pub fn get(&self, p: IVec2) -> Option<f32> {
         self.sample(p).map(CellLight::total)
@@ -215,11 +235,11 @@ impl IlluminationGrid {
 
     /// Stage explicit natural light levels.
     ///
-    /// The ray points towards the light source.
+    /// The ray points towards the light source. Components are rounded to whole cells.
     ///
     /// # Errors
     ///
-    /// Rejects negative or non-finite light levels and invalid ray components.
+    /// Rejects negative or non-finite levels and ray components outside `-4096..=4096` or non-finite.
     pub fn set_daylight(&mut self, open: f32, shade: f32, indoor: f32, ray: Vec2) -> Result<(), LightGridError> {
         if ![open, shade, indoor].into_iter().all(|v| v.is_finite() && v >= 0.0) {
             return Err(LightGridError::InvalidSky);
@@ -258,7 +278,7 @@ impl IlluminationGrid {
     /// # Errors
     ///
     /// Radius must be in (0, 4096].
-    /// Power must be in [0, 65535].
+    /// Power must be in `0..=65535`.
     pub fn set_light(&mut self, id: u32, pos: IVec2, radius: f32, power: f32) -> Result<(), LightGridError> {
         if !(radius > 0.0 && radius <= MAX_REACH && (0.0..=65_535.0).contains(&power)) {
             return Err(LightGridError::InvalidLight);
@@ -325,7 +345,9 @@ impl IlluminationGrid {
 
         // Invalidate affected artificial lights.
         for (&id, cache) in &mut self.lights {
-            if let Some(s) = cache.pending {
+            // Visibility weights describe the last committed source.
+            // A new or moved light will retrace during the flush.
+            if let Some(s) = cache.current {
                 let delta = (p.as_i64vec2() - s.pos.as_i64vec2()).as_vec2();
 
                 if delta.length_squared() <= s.radius * s.radius {

@@ -1,3 +1,5 @@
+/// The committed illumination and exposure of one grid cell.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct CellLight {
     /// Natural illumination from the sky or indoor ambient light.

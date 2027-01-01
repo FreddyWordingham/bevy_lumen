@@ -17,16 +17,19 @@ pub struct ShadowIndex {
 }
 
 impl ShadowIndex {
+    /// Number of currently indexed caster footprints.
     #[must_use]
     pub fn len(&self) -> usize {
         self.fixed.len() + self.moving.len()
     }
 
+    /// Whether the index contains no footprints.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
 
+    /// Number of footprints rebuilt during the most recent synchronisation.
     #[must_use]
     pub const fn rebuilt(&self) -> usize {
         self.rebuilt

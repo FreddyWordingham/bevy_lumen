@@ -7,6 +7,11 @@ use crate::{
     utils::install_renderer,
 };
 
+/// Install 2D lighting after Bevy's `DefaultPlugins`.
+///
+/// Add [`crate::LumenCamera`] to each lit camera.
+///
+/// If a gameplay grid is present, supply a commit system in [`crate::LumenFixedUpdateSet::Commit`].
 pub struct LumenPlugin;
 
 impl Plugin for LumenPlugin {

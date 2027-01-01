@@ -12,9 +12,9 @@ pub(crate) fn sync_grid_lights(
     transforms: TransformHelper,
     mut illumination_grid: ResMut<IlluminationGrid>,
     light_q: Query<(Entity, &GridLight, &PointLight, Option<&GridLightOffset>)>,
-    mut history: Local<(LightIds, LightIds)>,
+    mut seen: Local<LightIds>,
 ) {
-    let (previous, seen) = &mut *history;
+    let previous = mem::take(&mut illumination_grid.synced);
 
     seen.clear();
 
@@ -53,9 +53,9 @@ pub(crate) fn sync_grid_lights(
     }
 
     // Previously synchronised lights that were not seen this tick have been removed or disabled.
-    for &id in previous.difference(seen) {
+    for &id in previous.difference(&seen) {
         illumination_grid.remove_light(id);
     }
 
-    mem::swap(previous, seen);
+    illumination_grid.synced = mem::replace(&mut *seen, previous);
 }
