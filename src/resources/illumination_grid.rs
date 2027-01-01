@@ -1,4 +1,7 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    mem,
+};
 
 use bevy::prelude::*;
 
@@ -27,6 +30,78 @@ enum Exposure {
     Open,
     Shaded,
     Roofed,
+}
+
+/// Scratch storage for one predicted or requested sun direction.
+#[derive(Default)]
+struct SkyBuild {
+    ray: IVec2,
+    // The length is the cursor. Only the scanned prefix contains valid cells.
+    cells: Vec<Exposure>,
+    repairs: BTreeSet<u32>,
+    // None for speculative work.
+    // A requested ray can finish while the clock advances.
+    requested: Option<Sky>,
+}
+
+impl SkyBuild {
+    fn clear(&mut self) {
+        self.cells.clear();
+        self.repairs.clear();
+        self.requested = None;
+    }
+
+    fn mark(&mut self, i: u32) {
+        if (i as usize) < self.cells.len() {
+            self.repairs.insert(i);
+        }
+    }
+}
+
+fn quantize(ray: Vec2) -> Result<IVec2, LightGridError> {
+    if !ray.is_finite() || ray.abs().max_element() > MAX_REACH {
+        return Err(LightGridError::InvalidSky);
+    }
+    Ok(ray.round().as_ivec2())
+}
+
+/// Walk backwards from a changed blocker, including both sides of a corner.
+fn behind(p: IVec2, ray: IVec2, mut visit: impl FnMut(IVec2)) {
+    grid_ray::traverse(-ray, |step, corner| {
+        let mut mark = |offset| {
+            if let Some(cell) = p.checked_add(offset) {
+                visit(cell);
+            }
+        };
+
+        mark(step);
+
+        if let Some((a, b)) = corner {
+            mark(a);
+            mark(b);
+        }
+
+        true
+    });
+}
+
+fn exposure_at(
+    min: IVec2,
+    width: u32,
+    i: u32,
+    ray: IVec2,
+    solid: &impl Fn(IVec2) -> bool,
+    roof: &impl Fn(IVec2) -> bool,
+) -> Exposure {
+    let p = min + uvec2(i % width, i / width).as_ivec2();
+
+    if roof(p) {
+        Exposure::Roofed
+    } else if grid_ray::is_visible(p, ray, solid) {
+        Exposure::Open
+    } else {
+        Exposure::Shaded
+    }
 }
 
 /// A point light in gameplay coordinates.
@@ -58,6 +133,7 @@ pub struct IlluminationGrid {
 
     sky: Sky,
     next_sky: Sky,
+    build: SkyBuild,
 
     full_sky: bool,
     dirty_sky: BTreeSet<u32>,
@@ -90,6 +166,7 @@ impl IlluminationGrid {
 
             sky: default(),
             next_sky: default(),
+            build: default(),
 
             full_sky: true,
             dirty_sky: default(),
@@ -142,13 +219,9 @@ impl IlluminationGrid {
     ///
     /// # Errors
     ///
-    /// Rejects negative or non-finite light levels
-    /// and invalid ray components.
+    /// Rejects negative or non-finite light levels and invalid ray components.
     pub fn set_daylight(&mut self, open: f32, shade: f32, indoor: f32, ray: Vec2) -> Result<(), LightGridError> {
-        if ![open, shade, indoor].into_iter().all(|v| v.is_finite() && v >= 0.0)
-            || !ray.is_finite()
-            || ray.abs().max_element() > MAX_REACH
-        {
+        if ![open, shade, indoor].into_iter().all(|v| v.is_finite() && v >= 0.0) {
             return Err(LightGridError::InvalidSky);
         }
 
@@ -156,7 +229,7 @@ impl IlluminationGrid {
             open,
             shade,
             indoor,
-            ray: ray.round().as_ivec2(),
+            ray: quantize(ray)?,
         };
 
         Ok(())
@@ -218,10 +291,12 @@ impl IlluminationGrid {
 
     /// Queue a roof-only change.
     pub fn mark_roof_dirty(&mut self, p: IVec2) {
-        if !self.full_sky
-            && let Some(i) = self.index(p)
-        {
-            self.dirty_sky.insert(i);
+        if let Some(i) = self.index(p) {
+            if !self.full_sky {
+                self.dirty_sky.insert(i);
+            }
+
+            self.build.mark(i);
         }
     }
 
@@ -229,25 +304,26 @@ impl IlluminationGrid {
     pub fn mark_cell_dirty(&mut self, p: IVec2) {
         self.mark_roof_dirty(p);
 
+        // Update cells affected by the current sun.
         if !self.full_sky {
-            grid_ray::traverse(-self.sky.ray, |step, corner| {
-                let mut mark = |offset| {
-                    if let Some(cell) = p.checked_add(offset) {
-                        self.mark_roof_dirty(cell);
-                    }
-                };
-
-                mark(step);
-
-                if let Some((a, b)) = corner {
-                    mark(a);
-                    mark(b);
+            behind(p, self.sky.ray, |cell| {
+                if let Some(i) = self.index(cell) {
+                    self.dirty_sky.insert(i);
                 }
-
-                true
             });
         }
 
+        // Repair already calculated cells affected by
+        // the upcoming sun direction.
+        if !self.build.cells.is_empty() {
+            behind(p, self.build.ray, |cell| {
+                if let Some(i) = self.index(cell) {
+                    self.build.mark(i);
+                }
+            });
+        }
+
+        // Invalidate affected artificial lights.
         for (&id, cache) in &mut self.lights {
             if let Some(s) = cache.pending {
                 let delta = (p.as_i64vec2() - s.pos.as_i64vec2()).as_vec2();
@@ -260,11 +336,14 @@ impl IlluminationGrid {
         }
     }
 
-    /// Recalculate all visibility on the next flush.
+    /// Discard prepared sky work and request a full visibility rebuild.
     ///
     /// Useful after large map edits.
     pub fn invalidate_all(&mut self) {
         self.full_sky = true;
+
+        self.dirty_sky.clear();
+        self.build.clear();
 
         for (&id, cache) in &mut self.lights {
             cache.blocked_changed = true;
@@ -321,45 +400,215 @@ impl IlluminationGrid {
         }
     }
 
-    /// Commit staged changes using the current map state.
+    /// Whether the requested sky still requires a full exposure update.
     ///
-    /// The solid callback may receive coordinates outside
-    /// the grid. Return false for empty space.
+    /// Local edits, colour-only changes and speculative work do not count.
+    #[must_use]
+    pub fn sky_pending(&self) -> bool {
+        self.full_sky || self.next_sky.ray != self.sky.ray
+    }
+
+    /// The direction used by the current gameplay samples.
+    #[must_use]
+    pub const fn committed_sun_ray(&self) -> IVec2 {
+        self.sky.ray
+    }
+
+    /// Precompute a future ray without changing any gameplay samples.
     ///
-    /// The roof callback receives in-bounds coordinates.
-    pub fn flush(&mut self, solid: impl Fn(IVec2) -> bool, roof: impl Fn(IVec2) -> bool) -> LightGridStats {
-        let mut stats = LightGridStats::default();
+    /// Call after committing the current tick.
+    /// Returns cells evaluated, including repairs.
+    ///
+    /// An outstanding requested rebuild takes priority.
+    /// A different prediction replaces the previous one.
+    ///
+    /// Report map edits with the dirty methods.
+    ///
+    /// # Errors
+    ///
+    /// Rejects invalid ray components as in [`Self::set_daylight`].
+    pub fn prepare_sky(
+        &mut self,
+        ray: Vec2,
+        budget: usize,
+        solid: impl Fn(IVec2) -> bool,
+        roof: impl Fn(IVec2) -> bool,
+    ) -> Result<usize, LightGridError> {
+        let ray = quantize(ray)?;
 
-        let ray = self.next_sky.ray;
-
-        let count = self.size.x * self.size.y;
-
-        let mut refresh = |i: u32| {
-            let p = self.min + UVec2::new(i % self.size.x, i / self.size.x).as_ivec2();
-
-            self.exposure[i as usize] = if roof(p) {
-                Exposure::Roofed
-            } else if grid_ray::is_visible(p, ray, &solid) {
-                Exposure::Open
-            } else {
-                Exposure::Shaded
-            };
-
-            stats.sky_cells += 1;
-        };
-
-        // Refresh sky visibility.
-        if self.full_sky || ray != self.sky.ray {
-            (0..count).for_each(refresh);
-        } else {
-            for &i in &self.dirty_sky {
-                refresh(i);
-            }
+        if self.sky_pending() || ray == self.sky.ray || budget == 0 {
+            return Ok(0);
         }
 
-        self.sky = self.next_sky;
-        self.full_sky = false;
+        Ok(self.advance_sky(ray, budget, &solid, &roof))
+    }
+
+    fn advance_sky(
+        &mut self,
+        ray: IVec2,
+        budget: usize,
+        solid: &impl Fn(IVec2) -> bool,
+        roof: &impl Fn(IVec2) -> bool,
+    ) -> usize {
+        let build = &mut self.build;
+
+        // Start over if the requested direction differs from the direction currently being prepared.
+        if build.ray != ray {
+            build.clear();
+            build.ray = ray;
+        }
+
+        let sample = |i| exposure_at(self.min, self.size.x, i, ray, solid, roof);
+
+        let mut work = 0;
+
+        // Repair previously calculated cells first.
+        while work < budget
+            && let Some(i) = build.repairs.pop_first()
+        {
+            build.cells[i as usize] = sample(i);
+            work += 1;
+        }
+
+        // Continue calculating the unprocessed cells.
+        let start = build.cells.len();
+
+        let count = self.exposure.len();
+
+        let end = start.saturating_add(budget - work).min(count);
+
+        if end > start {
+            // Reserve once without cloning or filling the entire exposure map.
+            build.cells.reserve_exact(count - start);
+
+            let range = u32::try_from(start).unwrap()..u32::try_from(end).unwrap();
+
+            build.cells.extend(range.map(sample));
+        }
+
+        work + (end - start)
+    }
+
+    fn update_sky(&mut self, budget: usize, solid: &impl Fn(IVec2) -> bool, roof: &impl Fn(IVec2) -> bool) -> usize {
+        let count = self.exposure.len();
+
+        let mut work = 0;
+
+        if self.sky_pending() {
+            let mut target = self.next_sky;
+
+            // Allow an outstanding requested scan to finish when the clock advances rapidly.
+            if let Some(job) = self.build.requested
+                && budget < count
+                && target.ray != self.sky.ray
+                && target.ray != job.ray
+            {
+                target = job;
+            }
+
+            let matching = self.build.ray == target.ray && !self.build.cells.is_empty();
+
+            let ready = if budget >= count && !matching {
+                // Synchronous users can rebuild directly into the existing exposure buffer.
+                for i in 0..self.size.x * self.size.y {
+                    self.exposure[i as usize] = exposure_at(self.min, self.size.x, i, target.ray, solid, roof);
+                }
+
+                work = count;
+
+                true
+            } else if budget > 0 || matching {
+                // Continue an incremental or predicted scan.
+                work = self.advance_sky(target.ray, budget, solid, roof);
+
+                self.build.requested = Some(target);
+
+                if self.build.cells.len() == count && self.build.repairs.is_empty() {
+                    mem::swap(&mut self.exposure, &mut self.build.cells);
+
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            // Publish exposure and its matching lighting conditions together.
+            if ready {
+                self.build.clear();
+
+                self.sky = target;
+                self.full_sky = false;
+
+                self.dirty_sky.clear();
+            }
+        } else {
+            // Returning to the currently committed direction cancels an outstanding request.
+            if self.build.requested.is_some() {
+                self.build.clear();
+            }
+
+            // Brightness changes require no new visibility calculations.
+            self.sky = self.next_sky;
+        }
+
+        // Local map edits remain responsive while the next exposure map is being calculated.
+        for &i in &self.dirty_sky {
+            self.exposure[i as usize] = exposure_at(self.min, self.size.x, i, self.sky.ray, solid, roof);
+
+            work += 1;
+        }
+
         self.dirty_sky.clear();
+
+        work
+    }
+
+    /// Commit all staged changes immediately.
+    /// Reuse any matching prepared sky.
+    ///
+    /// The solid callback may receive coordinates outside the grid.
+    /// Return false for empty space.
+    ///
+    /// Roof queries are always in bounds.
+    pub fn flush(&mut self, solid: impl Fn(IVec2) -> bool, roof: impl Fn(IVec2) -> bool) -> LightGridStats {
+        self.flush_budgeted(usize::MAX, solid, roof)
+    }
+
+    /// Spend at most `budget` cell evaluations on a full
+    /// sky rebuild, including repairs.
+    ///
+    /// Live local edits and point lights commit separately
+    /// each tick and are additional work.
+    ///
+    /// During initialisation and after [`Self::invalidate_all`],
+    /// all exposure edits wait for the new map.
+    ///
+    /// A zero budget permits publication of a prepared map
+    /// but does no rebuild work.
+    ///
+    /// The old sky and its levels remain visible until the
+    /// replacement is complete.
+    ///
+    /// Finish a requested direction before catching up to
+    /// the latest one. Returning to the live direction
+    /// cancels the request.
+    ///
+    /// A whole-grid budget forces the latest target
+    /// immediately.
+    ///
+    /// Callbacks follow [`Self::flush`].
+    pub fn flush_budgeted(
+        &mut self,
+        budget: usize,
+        solid: impl Fn(IVec2) -> bool,
+        roof: impl Fn(IVec2) -> bool,
+    ) -> LightGridStats {
+        let mut stats = LightGridStats {
+            sky_cells: self.update_sky(budget, &solid, &roof),
+            ..default()
+        };
 
         // Refresh artificial illumination.
         while let Some(id) = self.dirty_lights.pop_first() {

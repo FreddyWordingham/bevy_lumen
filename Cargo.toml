@@ -88,3 +88,7 @@ required-features = ["visualizer"]
 [[example]]
 name = "receiver_batching"
 required-features = ["visualizer"]
+
+[[example]]
+name = "incremental_sky"
+required-features = ["visualizer"]

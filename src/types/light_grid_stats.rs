@@ -2,7 +2,9 @@ use bevy::prelude::Resource;
 
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LightGridStats {
-    /// Cells whose sky or roof exposure was recalculated.
+    /// Sky evaluations in this flush, including live edits and rebuild repairs.
+    ///
+    /// Separate calls to [`crate::IlluminationGrid::prepare_sky`] report their own work.
     pub sky_cells: usize,
     /// Lights whose contributions were updated.
     pub lights_updated: usize,

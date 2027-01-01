@@ -5,14 +5,12 @@ use bevy::prelude::*;
 pub enum LumenFixedUpdateSet {
     /// Synchronise tagged point lights with the illumination grid.
     ///
-    /// Systems responsible for movement, power and lighting
-    /// configuration should run before this set.
+    /// Systems responsible for movement, power and lighting configuration should run before this set.
     Sync,
 
     /// Commit staged illumination changes.
     ///
-    /// The consumer supplies map visibility information and
-    /// calls [`crate::IlluminationGrid::flush`] once.
+    /// The consumer supplies map visibility information and calls [`crate::IlluminationGrid::flush`] or [`crate::IlluminationGrid::flush_budgeted`] once.
     ///
     /// Systems querying illumination should run after this set.
     Commit,
