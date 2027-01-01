@@ -92,3 +92,7 @@ required-features = ["visualizer"]
 [[example]]
 name = "incremental_sky"
 required-features = ["visualizer"]
+
+[[example]]
+name = "diagnostics"
+required-features = ["visualizer"]

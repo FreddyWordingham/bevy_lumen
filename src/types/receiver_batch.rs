@@ -17,6 +17,7 @@ use bevy::{
 
 use crate::{
     components::PointLight,
+    resources::CameraLightingStats,
     types::{Pipelines, Source},
 };
 
@@ -106,6 +107,7 @@ impl ReceiverBatch {
         device: &RenderDevice,
         gpu: &RenderAssets<GpuImage>,
         p: &Pipelines,
+        stats: &mut CameraLightingStats,
     ) {
         let Ok(instances) = u32::try_from(lights.len()) else {
             return;
@@ -190,10 +192,6 @@ impl ReceiverBatch {
         // Receiver texture batching
         // ------------------------------------------------
 
-        let mut created = 0_u32;
-
-        let mut draws = 0_u32;
-
         draw_runs(
             &self.images,
             // Resolve each distinct image once.
@@ -214,7 +212,7 @@ impl ReceiverBatch {
                     )),
                 );
 
-                created += 1;
+                stats.receiver_bind_groups += 1;
 
                 Some(group)
             },
@@ -222,9 +220,11 @@ impl ReceiverBatch {
             |bindings, instances| {
                 pass.set_bind_group(0, bindings, &[]);
 
+                stats.drawn_receivers += instances.len();
+
                 pass.draw(0..6, instances);
 
-                draws += 1;
+                stats.receiver_batches += 1;
             },
         );
 
@@ -234,8 +234,10 @@ impl ReceiverBatch {
 
         trace!(
             target: "bevy_lumen::batching",
-            "receivers={} bind_groups={created} draws={draws}",
-            self.images.len()
+            "receivers={} bind_groups={} draws={}",
+            self.images.len(),
+            stats.receiver_bind_groups,
+            stats.receiver_batches,
         );
     }
 }

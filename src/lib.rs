@@ -18,7 +18,7 @@ pub use components::{
 };
 pub use errors::LightGridError;
 pub use plugin::LumenPlugin;
-pub use resources::{IlluminationGrid, Lighting, LightingSettings, RoofIndex, ShadowIndex};
+pub use resources::{CameraLightingStats, IlluminationGrid, Lighting, LightingSettings, LightingStats, RoofIndex, ShadowIndex};
 pub use sets::{LumenFixedUpdateSet, LumenPostUpdateSet};
 pub use settings::{AmbientLightSettings, DayCycleSettings, DirectionalLightSettings, PointLightSettings};
 pub use types::{CellLight, DirectionalLight, LightGridStats, OccluderShape, ShadowFootprint, ShadowMesh, ShadowMobility};
@@ -26,10 +26,10 @@ pub use types::{CellLight, DirectionalLight, LightGridStats, OccluderShape, Shad
 /// Common imports for the lighting plugin and its settings.
 pub mod prelude {
     pub use crate::{
-        AmbientLightSettings, CellLight, DayCycleSettings, DirectionalLight, DirectionalLightSettings, Emissive, GridLight,
-        GridLightOffset, IlluminationGrid, LightAnchor, LightGridError, LightGridStats, Lighting, LightingSettings,
-        LumenCamera, LumenFixedUpdateSet, LumenPlugin, LumenPostUpdateSet, OccluderShape, PointLight, PointLightSettings, Roof,
-        RoofIndex, ShadowAtlasSettings, ShadowCaster, ShadowFootprint, ShadowIndex, ShadowMesh, ShadowMobility, ShadowOwner,
-        ShadowPriority, ShadowReceiver,
+        AmbientLightSettings, CameraLightingStats, CellLight, DayCycleSettings, DirectionalLight, DirectionalLightSettings,
+        Emissive, GridLight, GridLightOffset, IlluminationGrid, LightAnchor, LightGridError, LightGridStats, Lighting,
+        LightingSettings, LightingStats, LumenCamera, LumenFixedUpdateSet, LumenPlugin, LumenPostUpdateSet, OccluderShape,
+        PointLight, PointLightSettings, Roof, RoofIndex, ShadowAtlasSettings, ShadowCaster, ShadowFootprint, ShadowIndex,
+        ShadowMesh, ShadowMobility, ShadowOwner, ShadowPriority, ShadowReceiver,
     };
 }

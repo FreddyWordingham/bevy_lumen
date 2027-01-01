@@ -5,19 +5,24 @@ use bevy::{
 };
 
 use crate::{
-    resources::Frames,
+    resources::{Frames, LightingStats},
     systems::{draw, extract},
 };
 
 /// Install the GPU renderer when a render world exists.
 pub(crate) fn install_renderer(app: &mut App) {
+    // Public diagnostics belong to the main world.
+    app.init_resource::<LightingStats>();
+
     let Some(render) = app.get_sub_app_mut(RenderApp) else {
         return;
     };
 
     render
         .init_resource::<Frames>()
-        .add_systems(ExtractSchedule, extract)
+        // Publish the previous frame before reusing
+        // its buffers for the next extraction.
+        .add_systems(ExtractSchedule, (LightingStats::publish, extract).chain())
         .add_systems(
             Core2d,
             draw.after(Core2dSystems::MainPass).before(Core2dSystems::EarlyPostProcess),

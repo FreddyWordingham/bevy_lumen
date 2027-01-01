@@ -170,6 +170,7 @@ pub(crate) fn draw(
     // --------------------------------------------------------
 
     frame.roofs.write_buffer(&device, &queue);
+
     frame.vertices.write_buffer(&device, &queue);
 
     frame.atlas_vertices.write_buffer(&device, &queue);
@@ -178,12 +179,17 @@ pub(crate) fn draw(
 
     frame.params.write_buffer(&device, &queue);
 
+    // Measure prepared geometry before upload can
+    // suppress unsupported receiver batches.
+    frame.stats.visible_receivers = frame.receivers.images.len();
+
+    frame.stats.directional_triangles = frame.vertices.len() / 3;
+
     frame.receivers.upload(&device, &queue);
 
     let Some(params) = frame.params.binding() else {
         return;
     };
-
     let encoder = context.command_encoder();
 
     // --------------------------------------------------------
@@ -241,6 +247,7 @@ pub(crate) fn draw(
         &device,
         &images,
         p,
+        &mut frame.stats,
     );
 
     // --------------------------------------------------------
@@ -264,15 +271,14 @@ pub(crate) fn draw(
 
     let mut pass = encoder.begin_render_pass(&RenderPassDescriptor {
         label: Some("lumen composite"),
-
         color_attachments: &[Some(attachment(post.destination))],
-
         ..default()
     });
 
     pass.set_pipeline(pipeline);
-
     pass.set_bind_group(0, &group, &[]);
-
     pass.draw(0..3, 0..1);
+
+    // This frame is now eligible for publication.
+    frame.encoded = true;
 }

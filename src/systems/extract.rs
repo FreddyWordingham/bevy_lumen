@@ -236,6 +236,7 @@ fn pack_lights(
 
 fn extract_roofs(frame: &mut Frame, roof_index: &RoofIndex, clip: Affine2, bounds: Rect) {
     roof_index.visit(bounds, |v, coverage| {
+        let before = frame.roofs.len();
         let a = clip.transform_point2(v[0]);
         for edge in v[1..].windows(2) {
             let b = clip.transform_point2(edge[0]);
@@ -246,7 +247,9 @@ fn extract_roofs(frame: &mut Frame, roof_index: &RoofIndex, clip: Affine2, bound
                 }
             }
         }
+        frame.stats.visible_roofs += usize::from(frame.roofs.len() > before);
     });
+    frame.stats.roof_triangles = frame.roofs.len() / 3;
 }
 
 #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
@@ -288,6 +291,11 @@ pub(crate) fn extract(
 
         let frame = frames.0.entry(id).or_default();
 
+        // Reset diagnostics for this camera.
+        frame.stats = default();
+        frame.encoded = false;
+
+        // Reset reusable geometry buffers.
         frame.roofs.clear();
         frame.vertices.clear();
         frame.atlas_vertices.clear();
@@ -393,8 +401,10 @@ pub(crate) fn extract(
             settings,
         );
 
-        // Append the additional anchor-only lights
-        // and prepare the receiver geometry.
+        // Record additional offscreen candidates before receiver preparation consumes the collection.
+        frame.stats.anchor_only_lights = anchor_lamps.len();
+
+        // Prepare owner-aware receiver geometry.
         receivers.prepare(
             &mut frame.receivers,
             clip,

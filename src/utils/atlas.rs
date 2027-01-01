@@ -99,6 +99,16 @@ pub(crate) fn allocate(lamps: &mut [Candidate], frame: &mut Frame, settings: Sha
 
     let state = &mut frame.atlas_state;
 
+    let counters = &mut frame.stats;
+    counters.visible_lights = frame.points.len() + dropped;
+    counters.shadowed_lights = lamps.len();
+    counters.dropped_lights = dropped;
+    counters.shadow_projections = state.projected;
+    counters.atlas_tiles_redrawn = state.redrawn;
+    counters.atlas_tiles_reused = lamps.len() - state.redrawn;
+    counters.atlas_tiles_by_size = counts;
+    counters.atlas_triangles = state.split / 3;
+
     let report = settings
         .log_allocations
         .then_some((counts, dropped, state.projected, state.redrawn));
