@@ -1,7 +1,14 @@
 [package]
 name = "bevy_lumen"
+description = "Height-aware 2D lighting for Bevy with dynamic shadows, day/night cycles and gameplay illumination queries."
+authors = ["Freddy Wordingham"]
 version = "0.0.0"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/FreddyWordingham/bevy_lumen"
+keywords = ["bevy", "lighting", "shadows", "2d", "gamedev"]
+categories = ["game-development", "graphics", "rendering"]
+readme = "README.md"
 
 [features]
 visualizer = [
