@@ -21,7 +21,10 @@ pub use plugin::LumenPlugin;
 pub use resources::{CameraLightingStats, IlluminationGrid, Lighting, LightingSettings, LightingStats, RoofIndex, ShadowIndex};
 pub use sets::{LumenFixedUpdateSet, LumenPostUpdateSet};
 pub use settings::{AmbientLightSettings, DayCycleSettings, DirectionalLightSettings, PointLightSettings};
-pub use types::{CellLight, DirectionalLight, LightGridStats, OccluderShape, ShadowFootprint, ShadowMesh, ShadowMobility};
+pub use types::{
+    CellLight, DirectionalLight, LightGridStats, OccluderShape, ShadowAtlasOverflow, ShadowFootprint, ShadowMesh,
+    ShadowMobility,
+};
 
 /// Common imports for the lighting plugin and its settings.
 pub mod prelude {
@@ -29,7 +32,7 @@ pub mod prelude {
         AmbientLightSettings, CameraLightingStats, CellLight, DayCycleSettings, DirectionalLight, DirectionalLightSettings,
         Emissive, GridLight, GridLightOffset, IlluminationGrid, LightAnchor, LightGridError, LightGridStats, Lighting,
         LightingSettings, LightingStats, LumenCamera, LumenFixedUpdateSet, LumenPlugin, LumenPostUpdateSet, OccluderShape,
-        PointLight, PointLightSettings, Roof, RoofIndex, ShadowAtlasSettings, ShadowCaster, ShadowFootprint, ShadowIndex,
-        ShadowMesh, ShadowMobility, ShadowOwner, ShadowPriority, ShadowReceiver,
+        PointLight, PointLightSettings, Roof, RoofIndex, ShadowAtlasOverflow, ShadowAtlasSettings, ShadowCaster,
+        ShadowFootprint, ShadowIndex, ShadowMesh, ShadowMobility, ShadowOwner, ShadowPriority, ShadowReceiver,
     };
 }

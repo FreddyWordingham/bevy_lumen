@@ -96,3 +96,7 @@ required-features = ["visualizer"]
 [[example]]
 name = "diagnostics"
 required-features = ["visualizer"]
+
+[[example]]
+name = "atlas_overflow"
+required-features = ["visualizer"]

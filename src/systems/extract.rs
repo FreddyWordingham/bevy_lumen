@@ -1,10 +1,15 @@
-use bevy::{camera::visibility::RenderLayers, math::Affine2, prelude::*, render::Extract};
+use bevy::{
+    camera::visibility::RenderLayers,
+    math::Affine2,
+    prelude::*,
+    render::{Extract, renderer::RenderDevice},
+};
 
 use crate::{
     components::{LumenCamera, PointLight, ShadowAtlasSettings, ShadowCaster, ShadowPriority},
     resources::{Frames, Lighting, RoofIndex, ShadowIndex},
     systems::Receivers,
-    types::{Candidate, Frame, LightIndex, ShadowMesh, Source},
+    types::{Candidate, Frame, LightIndex, ShadowAtlasOverflow, ShadowMesh, Source},
     utils::atlas,
 };
 
@@ -171,33 +176,43 @@ fn pack_lights(
     let mut remaining = settings.capacity();
 
     let mut dropped = 0;
+    let mut overflow = 0;
 
     state.projected = 0;
 
     visible.retain(|lamp| {
         if remaining == 0 {
-            let mut blocked = false;
+            if overflow == state.probes.len() {
+                state.probes.push(default());
+            }
+            let probe = &mut state.probes[overflow];
+            overflow += 1;
 
+            let mut blocked = false;
             index.visit_point(&lamp.light, lamp.pos, sky.dynamic_shadows, |id, fp| {
                 if !blocked && casters.contains(id) {
-                    mesh.clear();
-
-                    mesh.point(fp, &lamp.light, lamp.pos);
-
-                    state.projected += 1;
-
-                    blocked = !mesh.triangles.is_empty();
+                    blocked = probe.blocks(lamp, fp, mesh, &mut state.projected);
                 }
             });
 
+            let mut light = lamp.light;
             if blocked {
-                dropped += 1;
-            } else {
-                frame.receivers.lamp(&lamp.light, lamp.pos, lamp.instance);
-
-                frame.points.push(lamp.instance);
+                match settings.overflow {
+                    ShadowAtlasOverflow::DropLight => {
+                        dropped += 1;
+                        return false;
+                    }
+                    ShadowAtlasOverflow::DisableShadows => {
+                        light.shadows = false;
+                        frame.stats.fallback_lights += 1;
+                    }
+                }
             }
 
+            // Ground instances still have a zero tile width. Pass the same
+            // shadow decision to sprite receivers without editing the entity.
+            frame.receivers.lamp(&light, lamp.pos, lamp.instance);
+            frame.points.push(lamp.instance);
             return false;
         }
 
@@ -225,6 +240,8 @@ fn pack_lights(
 
         true
     });
+
+    state.probes.truncate(overflow);
 
     // Include every admitted shadowed light.
     for lamp in &*visible {
@@ -261,6 +278,7 @@ pub(crate) fn extract(
     camera_q: Extract<Query<CameraData, With<Camera2d>>>,
     shadow_caster_q: Extract<Query<&ShadowCaster>>,
     light_data_q: Extract<Query<LightData>>,
+    device: Option<Res<RenderDevice>>,
     mut frames: ResMut<Frames>,
     mut scratch: Local<ShadowMesh>,
     mut visible: Local<Vec<Candidate>>,
@@ -274,6 +292,7 @@ pub(crate) fn extract(
         return;
     }
 
+    let limit = device.as_ref().map_or(u32::MAX, |d| d.limits().max_texture_dimension_2d);
     let sun = &lighting.directional_light;
 
     let cap = lighting.shadow_limit();
@@ -281,9 +300,12 @@ pub(crate) fn extract(
     let direct = if sun.elevation > 0.0 { sun.radiance } else { Vec3::ZERO };
 
     for (id, camera, projection, transform, options, settings, layers) in &camera_q {
-        let (Projection::Orthographic(_), Some((clip, bounds)), Some(size)) =
-            (projection, mapping(camera, transform), camera.physical_target_size())
-        else {
+        let (Projection::Orthographic(_), Some((clip, bounds)), Some(size), Some(settings)) = (
+            projection,
+            mapping(camera, transform),
+            camera.physical_target_size(),
+            settings.copied().unwrap_or_default().resolved(limit),
+        ) else {
             frames.0.remove(&id);
 
             continue;
@@ -291,18 +313,7 @@ pub(crate) fn extract(
 
         let frame = frames.0.entry(id).or_default();
 
-        // Reset diagnostics for this camera.
-        frame.stats = default();
-        frame.encoded = false;
-
-        // Reset reusable geometry buffers.
-        frame.roofs.clear();
-        frame.vertices.clear();
-        frame.atlas_vertices.clear();
-        frame.params.clear();
-        frame.points.clear();
-
-        frame.receivers.reset(!options.show_mask && !receivers.sprites.is_empty());
+        frame.begin(settings.atlas_size, !options.show_mask && !receivers.sprites.is_empty());
 
         let ambient = lighting.outdoor_ambient.extend(f32::from(options.show_mask));
 
@@ -319,8 +330,6 @@ pub(crate) fn extract(
         // ------------------------------------------------
         // Point lights
         // ------------------------------------------------
-
-        let settings = settings.copied().filter(|s| s.is_valid()).unwrap_or_default();
 
         visible.clear();
 

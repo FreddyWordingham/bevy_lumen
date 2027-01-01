@@ -21,7 +21,16 @@ pub struct CameraLightingStats {
     /// a required shadow tile.
     pub dropped_lights: usize,
 
+    /// Lights that needed a tile but were rendered without shadows on overflow.
+    pub fallback_lights: usize,
+
     // Shadow atlas.
+    /// Effective side after device limits, even before lazy texture creation.
+    pub atlas_size: u16,
+
+    /// Maximum number of minimum-sized tiles for this camera.
+    pub atlas_capacity: usize,
+
     /// Point light and caster projections evaluated,
     /// including overflow checks.
     pub shadow_projections: usize,
@@ -56,8 +65,7 @@ pub struct CameraLightingStats {
     pub receiver_bind_groups: usize,
 
     // Environmental lighting.
-    /// Roof polygons that produced at least
-    /// one triangle.
+    /// Roof polygons that produced at least one triangle.
     pub visible_roofs: usize,
 
     /// Roof coverage triangles.
@@ -68,8 +76,24 @@ pub struct CameraLightingStats {
 }
 
 impl CameraLightingStats {
-    /// Ground lights submitted, with or without
-    /// a shadow tile.
+    /// Fraction of the effective atlas area reserved by admitted lights.
+    #[must_use]
+    pub fn atlas_utilisation(&self) -> f32 {
+        if self.atlas_size == 0 {
+            return 0.0;
+        }
+        let mut side = 64.0 / f32::from(self.atlas_size);
+        let mut used = 0.0;
+        for count in self.atlas_tiles_by_size {
+            // At most 4096 tiles fit in the largest atlas.
+            let tiles = f32::from(u16::try_from(count).unwrap_or(u16::MAX));
+            used = tiles.mul_add(side * side, used);
+            side *= 2.0;
+        }
+        used
+    }
+
+    /// Ground lights submitted, with or without a shadow tile.
     #[must_use]
     pub const fn rendered_lights(&self) -> usize {
         self.visible_lights.saturating_sub(self.dropped_lights)

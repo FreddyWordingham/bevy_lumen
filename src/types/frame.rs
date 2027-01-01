@@ -4,6 +4,7 @@ use bevy::{
 };
 
 use crate::{
+    constants::TEXELS_PER_ATLAS_AXIS,
     resources::CameraLightingStats,
     types::{AtlasState, ReceiverBatch},
 };
@@ -43,7 +44,10 @@ pub(crate) struct Frame {
     /// Previous requested resolutions and allocation statistics.
     pub(crate) atlas_state: AtlasState,
 
-    /// Fixed resolution, independent of camera size.
+    /// Effective side of the per-camera point shadow texture.
+    pub(crate) atlas_size: u16,
+
+    /// Allocated only when a light needs a tile.
     pub(crate) atlas: Option<TextureView>,
 }
 
@@ -61,7 +65,35 @@ impl Default for Frame {
             correction: None,
             targets: None,
             atlas_state: AtlasState::default(),
+            atlas_size: TEXELS_PER_ATLAS_AXIS,
             atlas: None,
+        }
+    }
+}
+
+impl Frame {
+    /// Reset per-view work before extraction. Keep reusable geometry on resize.
+    pub(crate) fn begin(&mut self, size: u16, receivers: bool) {
+        self.stats = default();
+        self.encoded = false;
+        self.roofs.clear();
+        self.vertices.clear();
+        self.atlas_vertices.clear();
+        self.params.clear();
+        self.points.clear();
+        self.receivers.reset(receivers);
+
+        // Old coordinates and texture contents belong to a different atlas.
+        if self.atlas_size == size {
+            return;
+        }
+        self.atlas_size = size;
+        self.atlas = None;
+        let state = &mut self.atlas_state;
+        state.previous.clear();
+        state.last = None;
+        for cache in state.lights.values_mut() {
+            cache.slot = None;
         }
     }
 }

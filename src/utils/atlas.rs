@@ -4,7 +4,6 @@ use bevy::{math::Affine2, prelude::*};
 
 use crate::{
     components::ShadowAtlasSettings,
-    constants::TEXELS_PER_ATLAS_AXIS,
     types::{AtlasState, Candidate, Frame},
 };
 
@@ -20,12 +19,12 @@ const fn area(side: u16) -> u32 {
 }
 
 /// Map an aligned area offset to a square in Morton order.
-pub(crate) fn tile(cursor: u32, side: u16) -> Vec3 {
+pub(crate) fn tile(cursor: u32, side: u16, atlas_size: u16) -> Vec3 {
     debug_assert_eq!(cursor % area(side), 0);
 
-    debug_assert!(cursor + area(side) <= area(TEXELS_PER_ATLAS_AXIS));
+    debug_assert!(cursor + area(side) <= area(atlas_size));
 
-    let (mut x, mut y, mut span) = (0, 0, TEXELS_PER_ATLAS_AXIS);
+    let (mut x, mut y, mut span) = (0, 0, atlas_size);
 
     while span > side {
         span /= 2;
@@ -45,10 +44,10 @@ pub(crate) fn tile(cursor: u32, side: u16) -> Vec3 {
 }
 
 /// Convert local coordinates to the atlas's clip space.
-pub(crate) fn local_to_atlas_space(local: Vec2, tile: Vec3) -> Vec2 {
+pub(crate) fn local_to_atlas_space(local: Vec2, tile: Vec3, atlas_size: u16) -> Vec2 {
     let uv = (local * vec2(0.5, -0.5) + Vec2::splat(0.5)).clamp(Vec2::ZERO, Vec2::ONE);
     let pixel = tile.xy() + uv * tile.z;
-    pixel / f32::from(TEXELS_PER_ATLAS_AXIS) * vec2(2.0, -2.0) + vec2(-1.0, 1.0)
+    pixel / f32::from(atlas_size) * vec2(2.0, -2.0) + vec2(-1.0, 1.0)
 }
 
 /// Input is in priority order.
@@ -59,7 +58,7 @@ pub(crate) fn allocate(lamps: &mut [Candidate], frame: &mut Frame, settings: Sha
 
     state.previous.clear();
 
-    let mut spare = area(TEXELS_PER_ATLAS_AXIS);
+    let mut spare = area(settings.atlas_size);
 
     // Reserve minimum tiles and retain
     // requested resolutions.
@@ -92,7 +91,7 @@ pub(crate) fn allocate(lamps: &mut [Candidate], frame: &mut Frame, settings: Sha
     state.lights.retain(|id, _| state.previous.contains_key(id));
 
     // Preserve compatible tile locations.
-    place(lamps, state);
+    place(lamps, state, settings.atlas_size);
 
     // Generate GPU work only where necessary.
     let counts = queue_tiles(lamps, frame, frame.atlas.is_some());
@@ -100,6 +99,8 @@ pub(crate) fn allocate(lamps: &mut [Candidate], frame: &mut Frame, settings: Sha
     let state = &mut frame.atlas_state;
 
     let counters = &mut frame.stats;
+    counters.atlas_size = settings.atlas_size;
+    counters.atlas_capacity = settings.capacity();
     counters.visible_lights = frame.points.len() + dropped;
     counters.shadowed_lights = lamps.len();
     counters.dropped_lights = dropped;
@@ -109,18 +110,16 @@ pub(crate) fn allocate(lamps: &mut [Candidate], frame: &mut Frame, settings: Sha
     counters.atlas_tiles_by_size = counts;
     counters.atlas_triangles = state.split / 3;
 
-    let report = settings
-        .log_allocations
-        .then_some((counts, dropped, state.projected, state.redrawn));
+    let report =
+        settings
+            .log_allocations
+            .then_some((counts, dropped, counters.fallback_lights, state.projected, state.redrawn));
 
     if report.is_some() && report != state.last {
         info!(
-            "Atlas [64, 128, 256, 512, 1024, 2048] = \
-             {counts:?}, dropped {dropped}, \
-             projected {}, redraw {}, reused {}",
-            state.projected,
-            state.redrawn,
-            lamps.len() - state.redrawn,
+            "Atlas {} [64, 128, 256, 512, 1024, 2048] = {counts:?}, dropped {dropped}, \
+             fallback {}, projected {}, redraw {}, reused {}",
+            counters.atlas_size, counters.fallback_lights, state.projected, state.redrawn, counters.atlas_tiles_reused,
         );
     }
 
@@ -130,10 +129,11 @@ pub(crate) fn allocate(lamps: &mut [Candidate], frame: &mut Frame, settings: Sha
 /// Reserve surviving owners first within each size.
 ///
 /// One flag per 64 by 64 square, expressed in the same Morton order as `tile()`.
-fn place(lamps: &mut [Candidate], state: &AtlasState) {
+fn place(lamps: &mut [Candidate], state: &AtlasState, atlas_size: u16) {
     const UNIT: usize = 64 * 64;
 
-    let mut used = [false; area(TEXELS_PER_ATLAS_AXIS) as usize / UNIT];
+    let mut slots = [false; area(ShadowAtlasSettings::MAX_ATLAS_SIZE) as usize / UNIT];
+    let used = &mut slots[..area(atlas_size) as usize / UNIT];
 
     // Larger squares must be placed first.
     lamps.sort_unstable_by_key(|l| (Reverse(l.side), l.id));
@@ -151,7 +151,9 @@ fn place(lamps: &mut [Candidate], state: &AtlasState) {
             {
                 let start = old as usize / UNIT;
 
-                let block = &mut used[start..start + step];
+                let Some(block) = used.get_mut(start..start + step) else {
+                    continue;
+                };
 
                 if !block.contains(&true) {
                     block.fill(true);
@@ -194,7 +196,7 @@ fn queue_tiles(lamps: &mut [Candidate], frame: &mut Frame, has_texture: bool) ->
     for lamp in &mut *lamps {
         let cursor = lamp.cursor.expect("placed tile");
 
-        let rect = tile(cursor, lamp.side);
+        let rect = tile(cursor, lamp.side, frame.atlas_size);
 
         let cache = state.lights.get_mut(&lamp.id).unwrap();
 
@@ -210,7 +212,7 @@ fn queue_tiles(lamps: &mut [Candidate], frame: &mut Frame, has_texture: bool) ->
             state.redrawn += 1;
 
             for (local, opacity) in cache.vertices() {
-                let p = local_to_atlas_space(local, rect);
+                let p = local_to_atlas_space(local, rect, frame.atlas_size);
 
                 frame.atlas_vertices.push([p.x, p.y, opacity]);
             }
@@ -241,7 +243,7 @@ fn queue_tiles(lamps: &mut [Candidate], frame: &mut Frame, has_texture: bool) ->
             let rect = Vec3::from_slice(&lamp.instance[9..]);
 
             for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-                let p = local_to_atlas_space(vec2(x, y), rect);
+                let p = local_to_atlas_space(vec2(x, y), rect, frame.atlas_size);
 
                 frame.atlas_vertices.push([p.x, p.y, 0.0]);
             }

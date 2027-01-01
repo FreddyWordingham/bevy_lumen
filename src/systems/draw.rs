@@ -16,7 +16,7 @@ use bevy::{
 };
 
 use crate::{
-    constants::{MASK, POINT_MAP, TEXELS_PER_ATLAS_AXIS},
+    constants::{MASK, POINT_MAP},
     resources::Frames,
     types::Pipelines,
 };
@@ -150,19 +150,17 @@ pub(crate) fn draw(
     };
 
     // --------------------------------------------------------
-    // Prepare the fixed-resolution shadow atlas.
+    // Allocate the resolved shadow atlas on demand.
     // --------------------------------------------------------
 
-    let has_shadows = !frame.atlas_state.previous.is_empty();
-
-    let atlas: &TextureView = if has_shadows {
+    let atlas: &TextureView = if frame.atlas_state.previous.is_empty() {
+        // Every tile has zero width. The shader skips sampling.
+        mask
+    } else {
+        let extent = UVec2::splat(u32::from(frame.atlas_size));
         frame
             .atlas
-            .get_or_insert_with(|| texture(&device, UVec2::splat(u32::from(TEXELS_PER_ATLAS_AXIS)), MASK, "lumen atlas"))
-    } else {
-        // All tile widths are zero.
-        // The shader will skip sampling.
-        mask
+            .get_or_insert_with(|| texture(&device, extent, MASK, "lumen atlas"))
     };
 
     // --------------------------------------------------------
@@ -190,6 +188,7 @@ pub(crate) fn draw(
     let Some(params) = frame.params.binding() else {
         return;
     };
+
     let encoder = context.command_encoder();
 
     // --------------------------------------------------------
