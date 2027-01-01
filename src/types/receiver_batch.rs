@@ -65,14 +65,7 @@ impl ReceiverBatch {
 
     pub(crate) fn lamp(&mut self, light: &PointLight, pos: Vec2, instance: [f32; 12]) {
         if self.enabled {
-            let h = light.height;
-
-            self.lamps.push(Source {
-                xyz: pos.extend(if h.is_finite() { h } else { 0.0 }),
-                radius: light.radius,
-                rgb: Vec3::from_slice(&instance[6..9]),
-                shadows: light.shadows && h.is_finite() && h > 0.0,
-            });
+            self.lamps.push(Source::point(light, pos, Vec3::from_slice(&instance[6..9])));
         }
     }
 

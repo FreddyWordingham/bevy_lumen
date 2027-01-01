@@ -4,7 +4,7 @@ use crate::{
     components::{LumenCamera, PointLight, ShadowAtlasSettings, ShadowCaster, ShadowPriority},
     resources::{Frames, Lighting, RoofIndex, ShadowIndex},
     systems::Receivers,
-    types::{Candidate, Frame, LightIndex, ShadowMesh},
+    types::{Candidate, Frame, LightIndex, ShadowMesh, Source},
     utils::atlas,
 };
 
@@ -60,19 +60,53 @@ fn plane(m: Mat4) -> Option<(Affine2, Rect)> {
     Some((clip, bounds))
 }
 
-/// Pack the screen-space data for a visible point light.
-fn point_instance(light: &PointLight, pos: Vec2, scale: f32, clip: Affine2, bounds: Rect) -> Option<[f32; 12]> {
+enum PointTarget {
+    /// A light that can contribute to the visible ground illumination.
+    Ground([f32; 12]),
+    /// A light required exclusively by offscreen anchored samples.
+    AnchorsOnly(Source),
+}
+
+/// Classify a point light for this camera.
+///
+/// A light reaching the ground always goes through normal atlas admission.
+fn point_target(
+    light: &PointLight,
+    pos: Vec2,
+    scale: f32,
+    clip: Affine2,
+    bounds: Rect,
+    anchors: Option<Rect>,
+) -> Option<PointTarget> {
     let r = light.radius;
+
+    // ------------------------------------------------
+    // Validate geometry
+    // ------------------------------------------------
 
     if !(pos.is_finite() && r > 0.0 && r <= PointLight::MAX_RADIUS) {
         return None;
     }
 
-    let nearest = pos.clamp(bounds.min, bounds.max);
+    // ------------------------------------------------
+    // Determine influence
+    // ------------------------------------------------
 
-    if pos.distance_squared(nearest) >= r * r {
+    let reaches = |area: Rect| {
+        let nearest = pos.clamp(area.min, area.max);
+
+        pos.distance_squared(nearest) < r * r
+    };
+
+    let on_screen = reaches(bounds);
+
+    if !on_screen && !anchors.is_some_and(reaches) {
         return None;
     }
+
+    // ------------------------------------------------
+    // Calculate linear radiance
+    // ------------------------------------------------
 
     let color = light.color;
 
@@ -84,19 +118,36 @@ fn point_instance(light: &PointLight, pos: Vec2, scale: f32, clip: Affine2, boun
 
     let rgb = rgb.max(Vec3::ZERO);
 
+    // ------------------------------------------------
+    // Anchor-only lighting
+    // ------------------------------------------------
+
+    if !on_screen {
+        return Some(PointTarget::AnchorsOnly(Source::point(light, pos, rgb)));
+    }
+
+    // ------------------------------------------------
+    // Visible ground lighting
+    // ------------------------------------------------
+
     let center = clip.transform_point2(pos);
 
     let x = clip.transform_vector2(Vec2::X * r);
+
     let y = clip.transform_vector2(Vec2::Y * r);
 
     if !center.is_finite() || !x.is_finite() || !y.is_finite() {
         return None;
     }
 
-    Some([
-        center.x, center.y, x.x, x.y, y.x, y.y, rgb.x, rgb.y, rgb.z, // Atlas allocation is assigned later.
+    Some(PointTarget::Ground([
+        // Clip-space centre.
+        center.x, center.y, // Horizontal axis.
+        x.x, x.y, // Vertical axis.
+        y.x, y.y, // Linear radiance.
+        rgb.x, rgb.y, rgb.z, // Atlas allocation is assigned later.
         0.0, 0.0, 0.0,
-    ])
+    ]))
 }
 
 fn pack_lights(
@@ -183,6 +234,21 @@ fn pack_lights(
     atlas::allocate(visible, frame, settings, dropped);
 }
 
+fn extract_roofs(frame: &mut Frame, roof_index: &RoofIndex, clip: Affine2, bounds: Rect) {
+    roof_index.visit(bounds, |v, coverage| {
+        let a = clip.transform_point2(v[0]);
+        for edge in v[1..].windows(2) {
+            let b = clip.transform_point2(edge[0]);
+            let c = clip.transform_point2(edge[1]);
+            if a.is_finite() && b.is_finite() && c.is_finite() {
+                for p in [a, b, c] {
+                    frame.roofs.push([p.x, p.y, coverage]);
+                }
+            }
+        }
+    });
+}
+
 #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 pub(crate) fn extract(
     receivers: Extract<Receivers>,
@@ -196,6 +262,7 @@ pub(crate) fn extract(
     mut scratch: Local<ShadowMesh>,
     mut visible: Local<Vec<Candidate>>,
     mut light_index: Local<LightIndex>,
+    mut anchor_lamps: Local<Vec<Source>>,
 ) {
     // Release resources belonging to removed cameras.
     frames.0.retain(|&id, _| lighting.enabled && camera_q.contains(id));
@@ -238,18 +305,7 @@ pub(crate) fn extract(
 
         // Roof coverage also applies at night and with cast shadows disabled.
         if !options.show_mask {
-            roof_index.visit(bounds, |v, coverage| {
-                let a = clip.transform_point2(v[0]);
-                for edge in v[1..].windows(2) {
-                    let b = clip.transform_point2(edge[0]);
-                    let c = clip.transform_point2(edge[1]);
-                    if a.is_finite() && b.is_finite() && c.is_finite() {
-                        for p in [a, b, c] {
-                            frame.roofs.push([p.x, p.y, coverage]);
-                        }
-                    }
-                }
-            });
+            extract_roofs(frame, &roof_index, clip, bounds);
         }
 
         // ------------------------------------------------
@@ -260,35 +316,73 @@ pub(crate) fn extract(
 
         visible.clear();
 
+        anchor_lamps.clear();
+
+        // Collect receiver sprites and determine
+        // whether offscreen samples require lighting.
+        let anchors = receivers.collect(&mut frame.receivers, bounds, layers.unwrap_or_default());
+
         if !options.show_mask && lighting.point_light_scale > 0.0 {
             let diameter = atlas::unit_diameter(clip, size);
 
             for (id, light, transform, priority) in &light_data_q {
                 let pos = transform.translation().xy();
 
-                if let Some(instance) = point_instance(light, pos, lighting.point_light_scale, clip, bounds) {
-                    if !lighting.static_shadows || !light.shadows || !light.height.is_finite() || light.height <= 0.0 {
-                        frame.receivers.lamp(light, pos, instance);
-                        frame.points.push(instance);
+                // ----------------------------------------
+                // Classify the light
+                // ----------------------------------------
+
+                let instance = match point_target(light, pos, lighting.point_light_scale, clip, bounds, anchors) {
+                    Some(PointTarget::Ground(instance)) => instance,
+
+                    Some(PointTarget::AnchorsOnly(source)) => {
+                        anchor_lamps.push(source);
+
                         continue;
                     }
 
-                    let previous = frame.atlas_state.previous.get(&id).copied();
+                    None => continue,
+                };
 
-                    visible.push(Candidate {
-                        id,
-                        priority: priority.map_or(0, |p| p.0),
-                        light: *light,
-                        pos,
-                        instance,
-                        cursor: None,
-                        desired: settings.desired(diameter * light.radius, previous),
-                        side: settings.min_tile,
-                    });
+                // ----------------------------------------
+                // Unshadowed ground lighting
+                // ----------------------------------------
+
+                if !lighting.static_shadows || !light.shadows || !light.height.is_finite() || light.height <= 0.0 {
+                    frame.receivers.lamp(light, pos, instance);
+
+                    frame.points.push(instance);
+
+                    continue;
                 }
+
+                // ----------------------------------------
+                // Shadow atlas candidates
+                // ----------------------------------------
+
+                let previous = frame.atlas_state.previous.get(&id).copied();
+
+                visible.push(Candidate {
+                    id,
+
+                    priority: priority.map_or(0, |p| p.0),
+
+                    light: *light,
+
+                    pos,
+
+                    instance,
+
+                    cursor: None,
+
+                    desired: settings.desired(diameter * light.radius, previous),
+
+                    side: settings.min_tile,
+                });
             }
         }
 
+        // Perform ordinary atlas admission.
         pack_lights(
             &mut visible,
             frame,
@@ -299,11 +393,13 @@ pub(crate) fn extract(
             settings,
         );
 
+        // Append the additional anchor-only lights
+        // and prepare the receiver geometry.
         receivers.prepare(
             &mut frame.receivers,
             clip,
             bounds,
-            layers.unwrap_or_default(),
+            &mut anchor_lamps,
             &lighting,
             &shadow_index,
             &roof_index,

@@ -98,6 +98,7 @@ impl Receivers<'_, '_> {
         mode: ShadowReceiver,
         height: f32,
         lights: &LightIndex,
+        anchor_start: usize,
     ) {
         let shadows = sky.static_shadows && mode != ShadowReceiver::NoShadows;
 
@@ -131,8 +132,6 @@ impl Receivers<'_, '_> {
         // Point lights
         // ------------------------------------------------
 
-        // Only upward-facing surfaces reject lamps
-        // underneath them.
         let min_z = if matches!(mode, ShadowReceiver::Top { .. }) {
             height
         } else {
@@ -140,6 +139,12 @@ impl Receivers<'_, '_> {
         };
 
         lights.visit(area, min_z, |i| {
+            // Only anchored receivers can use
+            // offscreen-only lamps.
+            if i >= anchor_start && mode != ShadowReceiver::Anchored {
+                return;
+            }
+
             let mut lamp = batch.lamps[i];
 
             // Individual height rejection.
@@ -200,7 +205,7 @@ impl Receivers<'_, '_> {
         batch: &mut ReceiverBatch,
         clip: Affine2,
         bounds: Rect,
-        layers: &RenderLayers,
+        anchor_lamps: &mut Vec<Source>,
         sky: &Lighting,
         index: &ShadowIndex,
         roofs: &RoofIndex,
@@ -210,15 +215,12 @@ impl Receivers<'_, '_> {
             return;
         }
 
-        // Collect visible sprites on this camera's layers.
-        for (id, sprite, _, transform, visible, _, _, _, mask) in &self.sprites {
-            if visible.get()
-                && layers.intersects(mask.unwrap_or_default())
-                && matches!(sprite.image_mode, SpriteImageMode::Auto)
-            {
-                batch.order.push((transform.translation().z, id));
-            }
-        }
+        // Preserve the admitted lights first.
+        let anchor_start = batch.lamps.len();
+
+        // Append lights that exclusively serve
+        // anchored receivers.
+        batch.lamps.append(anchor_lamps);
 
         // Build the point light index for this camera.
         lights.rebuild(&batch.lamps, bounds, batch.order.len());
@@ -242,17 +244,9 @@ impl Receivers<'_, '_> {
 
             let matrix = transform.to_matrix();
 
-            let mut half_x = matrix.x_axis.xy() * size.x * 0.5;
-
-            let mut half_y = matrix.y_axis.xy() * size.y * 0.5;
-
-            let centre = transform.translation().xy() - 2.0 * (half_x * anchor.0.x + half_y * anchor.0.y);
-
-            let mut area = Rect::from_center_half_size(centre, half_x.abs() + half_y.abs());
-
-            if !matrix.is_finite() || !area.min.cmple(bounds.max).all() || !bounds.min.cmple(area.max).all() {
+            let Some((centre, mut half_x, mut half_y, mut area)) = geometry(matrix, anchor.0, size, bounds) else {
                 continue;
-            }
+            };
 
             let clip_centre = clip.transform_point2(centre);
 
@@ -264,7 +258,7 @@ impl Receivers<'_, '_> {
 
             // Anchored receivers use a single lighting position.
             if mode == ShadowReceiver::Anchored {
-                sample = matrix.transform_point3(offset.map_or(Vec2::ZERO, |a| a.0).extend(0.0)).xy();
+                sample = anchor_sample(transform, offset);
 
                 if !sample.is_finite() {
                     continue;
@@ -293,7 +287,7 @@ impl Receivers<'_, '_> {
             // A negative strength identifies an ordinary receiver.
             let strength = emission.copied().map_or_else(
                 || {
-                    self.lighting(batch, index, sky, self.owner(id), area, mode, height, lights);
+                    self.lighting(batch, index, sky, self.owner(id), area, mode, height, lights, anchor_start);
                     -1.0
                 },
                 Emissive::strength,
@@ -350,4 +344,76 @@ impl Receivers<'_, '_> {
             ]);
         }
     }
+
+    /// Select sprites before point-light culling.
+    ///
+    /// Only visible anchored sprites can require light outside this camera's world bounds.
+    pub(crate) fn collect(&self, batch: &mut ReceiverBatch, bounds: Rect, layers: &RenderLayers) -> Option<Rect> {
+        if !batch.enabled {
+            return None;
+        }
+
+        let mut samples: Option<Rect> = None;
+
+        for (id, sprite, anchor, transform, visible, receiver, emission, offset, mask) in &self.sprites {
+            // --------------------------------------------
+            // Sprite visibility
+            // --------------------------------------------
+
+            if !visible.get()
+                || !layers.intersects(mask.unwrap_or_default())
+                || !matches!(sprite.image_mode, SpriteImageMode::Auto)
+            {
+                continue;
+            }
+
+            batch.order.push((transform.translation().z, id));
+
+            // --------------------------------------------
+            // Anchored lighting
+            // --------------------------------------------
+
+            if emission.is_some() || receiver != Some(&ShadowReceiver::Anchored) {
+                continue;
+            }
+
+            let sample = anchor_sample(transform, offset);
+
+            if !sample.is_finite() || bounds.contains(sample) {
+                continue;
+            }
+
+            // ViewVisibility may have been set by
+            // another camera.
+            let Some((size, _, _)) = self.region(sprite) else {
+                continue;
+            };
+
+            if geometry(transform.to_matrix(), anchor.0, size, bounds).is_some() {
+                samples = Some(samples.map_or_else(|| Rect::from_corners(sample, sample), |area| area.union_point(sample)));
+            }
+        }
+
+        samples
+    }
+}
+
+/// Resolve the lighting sample in world space.
+fn anchor_sample(transform: &GlobalTransform, offset: Option<&LightAnchor>) -> Vec2 {
+    offset.map_or_else(
+        || transform.translation().xy(),
+        |a| transform.transform_point(a.0.extend(0.0)).xy(),
+    )
+}
+
+/// A sprite's world centre, axes and bounding box for the current camera.
+fn geometry(matrix: Mat4, anchor: Vec2, size: Vec2, bounds: Rect) -> Option<(Vec2, Vec2, Vec2, Rect)> {
+    let half_x = matrix.x_axis.xy() * size.x * 0.5;
+    let half_y = matrix.y_axis.xy() * size.y * 0.5;
+
+    let centre = matrix.w_axis.xy() - 2.0 * (half_x * anchor.x + half_y * anchor.y);
+    let area = Rect::from_center_half_size(centre, half_x.abs() + half_y.abs());
+
+    (matrix.is_finite() && area.min.cmple(bounds.max).all() && bounds.min.cmple(area.max).all())
+        .then_some((centre, half_x, half_y, area))
 }
