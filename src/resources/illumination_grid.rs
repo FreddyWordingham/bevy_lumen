@@ -12,19 +12,19 @@ use crate::{
     utils::{grid_ray, luminance},
 };
 
-const MAX_REACH: f32 = 4096.0;
-const SCALE: f32 = 65536.0;
+const MAX_REACH_CELLS: f32 = 4096.0;
+const FIXED_POINT_SCALE: f32 = 65536.0;
 
-/// Current natural lighting levels.
+/// Store the sun direction alongside the light levels for each type of exposure.
 #[derive(Clone, Copy, Default)]
 struct Sky {
-    open: f32,
-    shade: f32,
-    indoor: f32,
-    ray: IVec2,
+    open_daylight: f32,
+    shaded_daylight: f32,
+    indoor_ambient: f32,
+    sun_ray: IVec2,
 }
 
-/// Geometric exposure of a single cell.
+/// Classify how much of the sky a cell can see.
 #[derive(Clone, Copy)]
 enum Exposure {
     Open,
@@ -32,53 +32,51 @@ enum Exposure {
     Roofed,
 }
 
-/// Scratch storage for one predicted or requested sun direction.
+/// Track progress on one predicted or requested sun direction.
 #[derive(Default)]
 struct SkyBuild {
-    ray: IVec2,
-    // The length is the cursor. Only the scanned prefix contains valid cells.
-    cells: Vec<Exposure>,
-    repairs: BTreeSet<u32>,
-    // None for speculative work.
-    // A requested ray can finish while the clock advances.
-    requested: Option<Sky>,
+    sun_ray: IVec2,
+    // The length gives the index of the next cell to scan.
+    scanned_cells: Vec<Exposure>,
+    pending_repairs: BTreeSet<u32>,
+    // Predictions leave this empty until the game requests the corresponding sky.
+    requested_sky: Option<Sky>,
 }
 
 impl SkyBuild {
     fn clear(&mut self) {
-        self.cells.clear();
-        self.repairs.clear();
-        self.requested = None;
+        self.scanned_cells.clear();
+        self.pending_repairs.clear();
+        self.requested_sky = None;
     }
 
-    fn mark(&mut self, i: u32) {
-        if (i as usize) < self.cells.len() {
-            self.repairs.insert(i);
+    fn mark_if_scanned(&mut self, cell_index: u32) {
+        if (cell_index as usize) < self.scanned_cells.len() {
+            self.pending_repairs.insert(cell_index);
         }
     }
 }
 
-fn quantize(ray: Vec2) -> Result<IVec2, LightGridError> {
-    if !ray.is_finite() || ray.abs().max_element() > MAX_REACH {
+fn quantize_sun_ray(sun_ray: Vec2) -> Result<IVec2, LightGridError> {
+    if !sun_ray.is_finite() || sun_ray.abs().max_element() > MAX_REACH_CELLS {
         return Err(LightGridError::InvalidSky);
     }
-    Ok(ray.round().as_ivec2())
+    Ok(sun_ray.round().as_ivec2())
 }
 
 /// Walk backwards from a changed blocker, including both sides of a corner.
-fn behind(p: IVec2, ray: IVec2, mut visit: impl FnMut(IVec2)) {
-    grid_ray::traverse(-ray, |step, corner| {
-        let mut mark = |offset| {
-            if let Some(cell) = p.checked_add(offset) {
+fn visit_cells_behind(blocker: IVec2, sun_ray: IVec2, mut visit: impl FnMut(IVec2)) {
+    grid_ray::traverse(-sun_ray, |cell_offset, corner_neighbours| {
+        let mut visit_offset = |offset| {
+            if let Some(cell) = blocker.checked_add(offset) {
                 visit(cell);
             }
         };
 
-        mark(step);
-
-        if let Some((a, b)) = corner {
-            mark(a);
-            mark(b);
+        visit_offset(cell_offset);
+        if let Some((horizontal, vertical)) = corner_neighbours {
+            visit_offset(horizontal);
+            visit_offset(vertical);
         }
 
         true
@@ -86,62 +84,61 @@ fn behind(p: IVec2, ray: IVec2, mut visit: impl FnMut(IVec2)) {
 }
 
 fn exposure_at(
-    min: IVec2,
-    width: u32,
-    i: u32,
-    ray: IVec2,
-    solid: &impl Fn(IVec2) -> bool,
-    roof: &impl Fn(IVec2) -> bool,
+    origin: IVec2,
+    grid_width: u32,
+    cell_index: u32,
+    sun_ray: IVec2,
+    is_solid: &impl Fn(IVec2) -> bool,
+    is_roofed: &impl Fn(IVec2) -> bool,
 ) -> Exposure {
-    let p = min + uvec2(i % width, i / width).as_ivec2();
+    let cell = origin + uvec2(cell_index % grid_width, cell_index / grid_width).as_ivec2();
 
-    if roof(p) {
+    if is_roofed(cell) {
         Exposure::Roofed
-    } else if grid_ray::is_visible(p, ray, solid) {
+    } else if grid_ray::is_visible(cell, sun_ray, is_solid) {
         Exposure::Open
     } else {
         Exposure::Shaded
     }
 }
 
-/// A point light in gameplay coordinates.
+/// Describe a point light in gameplay coordinates.
 #[derive(Clone, Copy, PartialEq)]
-struct Source {
-    pos: IVec2,
+struct GridLightSource {
+    position: IVec2,
     radius: f32,
     power: f32,
 }
 
-/// Cached visibility and staged changes for one light.
+/// Cache visibility and stage changes for a single light.
 #[derive(Default)]
-struct Cache {
-    current: Option<Source>,
-    pending: Option<Source>,
-    blocked_changed: bool,
-    weights: Vec<(u32, f32)>,
+struct LightCache {
+    committed: Option<GridLightSource>,
+    staged: Option<GridLightSource>,
+    visibility_dirty: bool,
+    cell_weights: Vec<(u32, f32)>,
 }
 
-/// Camera-independent gameplay illumination.
+/// Track gameplay illumination independently of the camera.
 #[derive(Resource)]
 pub struct IlluminationGrid {
-    min: IVec2,
-    max: IVec2,
+    origin: IVec2,
+    last_cell: IVec2,
     size: UVec2,
 
     exposure: Vec<Exposure>,
-    totals: Vec<u64>,
+    artificial_totals: Vec<u64>,
 
-    sky: Sky,
-    next_sky: Sky,
-    build: SkyBuild,
+    committed_sky: Sky,
+    staged_sky: Sky,
+    sky_build: SkyBuild,
+    requires_full_rebuild: bool,
+    dirty_sky_cells: BTreeSet<u32>,
 
-    full_sky: bool,
-    dirty_sky: BTreeSet<u32>,
-
-    lights: BTreeMap<u32, Cache>,
-    dirty_lights: BTreeSet<u32>,
-    // IDs owned by ECS synchronisation for this grid only.
-    pub(crate) synced: HashSet<u32>,
+    light_caches: BTreeMap<u32, LightCache>,
+    dirty_light_ids: BTreeSet<u32>,
+    // Keep ECS ownership local to this grid so a map change cannot remove lights from the new map.
+    pub(crate) synced_light_ids: HashSet<u32>,
 }
 
 impl IlluminationGrid {
@@ -150,7 +147,7 @@ impl IlluminationGrid {
     ///
     /// # Panics
     ///
-    /// Panics if [`Self::try_new`] returns an error.
+    /// This method panics if [`Self::try_new`] returns an error.
     #[must_use]
     pub fn new(origin: IVec2, size: UVec2) -> Self {
         Self::try_new(origin, size).expect("could not create illumination grid")
@@ -160,8 +157,9 @@ impl IlluminationGrid {
     ///
     /// # Errors
     ///
-    /// [`LightGridError::InvalidBounds`] indicates an empty axis, an axis larger
-    /// than `i32::MAX`, more than `u32::MAX` cells or unrepresentable coordinates.
+    /// [`LightGridError::InvalidBounds`] indicates invalid dimensions or unrepresentable coordinates.
+    /// Each axis must contain between one and `i32::MAX` cells.
+    /// The grid can contain at most `u32::MAX` cells in total.
     /// [`LightGridError::AllocationFailed`] indicates a failed initial reservation.
     pub fn try_new(origin: IVec2, size: UVec2) -> Result<Self, LightGridError> {
         use LightGridError::{AllocationFailed, InvalidBounds};
@@ -169,59 +167,60 @@ impl IlluminationGrid {
         if size.min_element() == 0 || i32::try_from(size.max_element()).is_err() {
             return Err(InvalidBounds);
         }
-        let count = size.x.checked_mul(size.y).ok_or(InvalidBounds)? as usize;
-        let max = origin.checked_add(size.as_ivec2() - IVec2::ONE).ok_or(InvalidBounds)?;
+
+        let cell_count = size.x.checked_mul(size.y).ok_or(InvalidBounds)? as usize;
+        let last_cell = origin.checked_add(size.as_ivec2() - IVec2::ONE).ok_or(InvalidBounds)?;
 
         let mut exposure = Vec::new();
-        let mut totals = Vec::new();
-        exposure.try_reserve_exact(count).map_err(|_| AllocationFailed)?;
-        totals.try_reserve_exact(count).map_err(|_| AllocationFailed)?;
-        exposure.resize(count, Exposure::Open);
-        totals.resize(count, 0);
+        let mut artificial_totals = Vec::new();
+        exposure.try_reserve_exact(cell_count).map_err(|_| AllocationFailed)?;
+        artificial_totals
+            .try_reserve_exact(cell_count)
+            .map_err(|_| AllocationFailed)?;
+        exposure.resize(cell_count, Exposure::Open);
+        artificial_totals.resize(cell_count, 0);
 
         Ok(Self {
-            min: origin,
-            max,
+            origin,
+            last_cell,
             size,
             exposure,
-            totals,
-            sky: default(),
-            next_sky: default(),
-            build: default(),
-            full_sky: true,
-            dirty_sky: default(),
-            lights: default(),
-            dirty_lights: default(),
-            synced: default(),
+            artificial_totals,
+            committed_sky: default(),
+            staged_sky: default(),
+            sky_build: default(),
+            requires_full_rebuild: true,
+            dirty_sky_cells: default(),
+            light_caches: default(),
+            dirty_light_ids: default(),
+            synced_light_ids: default(),
         })
     }
 
     /// Convert world cell coordinates to a linear index.
-    fn index(&self, p: IVec2) -> Option<u32> {
-        if p.cmplt(self.min).any() || p.cmpgt(self.max).any() {
+    fn cell_index(&self, cell: IVec2) -> Option<u32> {
+        if cell.cmplt(self.origin).any() || cell.cmpgt(self.last_cell).any() {
             return None;
         }
 
-        let q = (p - self.min).as_uvec2();
-
-        Some(q.y * self.size.x + q.x)
+        let relative_cell = (cell - self.origin).as_uvec2();
+        Some(relative_cell.y * self.size.x + relative_cell.x)
     }
 
     /// Read the last committed illumination, or `None` outside the grid.
     #[must_use]
     #[allow(clippy::cast_precision_loss)]
-    pub fn sample(&self, p: IVec2) -> Option<CellLight> {
-        let i = self.index(p)? as usize;
-
-        let exposure = self.exposure[i];
+    pub fn sample(&self, cell: IVec2) -> Option<CellLight> {
+        let cell_index = self.cell_index(cell)? as usize;
+        let exposure = self.exposure[cell_index];
 
         Some(CellLight {
             daylight: match exposure {
-                Exposure::Open => self.sky.open,
-                Exposure::Shaded => self.sky.shade,
-                Exposure::Roofed => self.sky.indoor,
+                Exposure::Open => self.committed_sky.open_daylight,
+                Exposure::Shaded => self.committed_sky.shaded_daylight,
+                Exposure::Roofed => self.committed_sky.indoor_ambient,
             },
-            artificial: self.totals[i] as f32 / SCALE,
+            artificial: self.artificial_totals[cell_index] as f32 / FIXED_POINT_SCALE,
             roofed: matches!(exposure, Exposure::Roofed),
             sky_visible: matches!(exposure, Exposure::Open),
         })
@@ -229,27 +228,38 @@ impl IlluminationGrid {
 
     /// Read committed total illumination, or `None` outside the grid.
     #[must_use]
-    pub fn get(&self, p: IVec2) -> Option<f32> {
-        self.sample(p).map(CellLight::total)
+    pub fn get(&self, cell: IVec2) -> Option<f32> {
+        self.sample(cell).map(CellLight::total)
     }
 
     /// Stage explicit natural light levels.
     ///
-    /// The ray points towards the light source. Components are rounded to whole cells.
+    /// The ray points towards the light source.
+    /// The grid rounds each component to a whole number of cells.
     ///
     /// # Errors
     ///
-    /// Rejects negative or non-finite levels and ray components outside `-4096..=4096` or non-finite.
-    pub fn set_daylight(&mut self, open: f32, shade: f32, indoor: f32, ray: Vec2) -> Result<(), LightGridError> {
-        if ![open, shade, indoor].into_iter().all(|v| v.is_finite() && v >= 0.0) {
+    /// Levels must be finite and non-negative.
+    /// Each ray component must be finite and within `-4096..=4096`.
+    pub fn set_daylight(
+        &mut self,
+        open_daylight: f32,
+        shaded_daylight: f32,
+        indoor_ambient: f32,
+        sun_ray: Vec2,
+    ) -> Result<(), LightGridError> {
+        if ![open_daylight, shaded_daylight, indoor_ambient]
+            .into_iter()
+            .all(|level| level.is_finite() && level >= 0.0)
+        {
             return Err(LightGridError::InvalidSky);
         }
 
-        self.next_sky = Sky {
-            open,
-            shade,
-            indoor,
-            ray: quantize(ray)?,
+        self.staged_sky = Sky {
+            open_daylight,
+            shaded_daylight,
+            indoor_ambient,
+            sun_ray: quantize_sun_ray(sun_ray)?,
         };
 
         Ok(())
@@ -259,17 +269,16 @@ impl IlluminationGrid {
     ///
     /// # Errors
     ///
-    /// Returns the same errors as [`Self::set_daylight`].
-    pub fn set_lighting(&mut self, sky: &Lighting, height: f32) -> Result<(), LightGridError> {
-        let sun = sky.directional_light;
-
-        let direct = if sun.elevation > 0.0 { sun.radiance } else { Vec3::ZERO };
+    /// This method returns the same errors as [`Self::set_daylight`].
+    pub fn set_lighting(&mut self, lighting: &Lighting, blocker_height: f32) -> Result<(), LightGridError> {
+        let sun = lighting.directional_light;
+        let direct_radiance = if sun.elevation > 0.0 { sun.radiance } else { Vec3::ZERO };
 
         self.set_daylight(
-            luminance(sky.outdoor_ambient + direct),
-            luminance(sky.outdoor_ambient),
-            luminance(sky.indoor_ambient),
-            sky.grid_sun_ray(height),
+            luminance(lighting.outdoor_ambient + direct_radiance),
+            luminance(lighting.outdoor_ambient),
+            luminance(lighting.indoor_ambient),
+            lighting.grid_sun_ray(blocker_height),
         )
     }
 
@@ -277,82 +286,77 @@ impl IlluminationGrid {
     ///
     /// # Errors
     ///
-    /// Radius must be in (0, 4096].
+    /// The radius must be positive and at most 4096 cells.
     /// Power must be in `0..=65535`.
-    pub fn set_light(&mut self, id: u32, pos: IVec2, radius: f32, power: f32) -> Result<(), LightGridError> {
-        if !(radius > 0.0 && radius <= MAX_REACH && (0.0..=65_535.0).contains(&power)) {
+    pub fn set_light(&mut self, light_id: u32, position: IVec2, radius: f32, power: f32) -> Result<(), LightGridError> {
+        if !(radius > 0.0 && radius <= MAX_REACH_CELLS && (0.0..=65_535.0).contains(&power)) {
             return Err(LightGridError::InvalidLight);
         }
 
-        let cache = self.lights.entry(id).or_default();
-
-        let next = Some(Source { pos, radius, power });
-
-        if cache.pending != next {
-            cache.pending = next;
-            self.dirty_lights.insert(id);
+        let cache = self.light_caches.entry(light_id).or_default();
+        let staged_light = Some(GridLightSource { position, radius, power });
+        if cache.staged != staged_light {
+            cache.staged = staged_light;
+            self.dirty_light_ids.insert(light_id);
         }
 
         Ok(())
     }
 
     /// Stage removal of a light.
-    pub fn remove_light(&mut self, id: u32) {
-        if let Some(cache) = self.lights.get_mut(&id) {
-            cache.pending = None;
-            self.dirty_lights.insert(id);
+    pub fn remove_light(&mut self, light_id: u32) {
+        if let Some(cache) = self.light_caches.get_mut(&light_id) {
+            cache.staged = None;
+            self.dirty_light_ids.insert(light_id);
         }
     }
 
-    /// Used internally by the ECS integration.
-    pub(crate) fn has_light(&self, id: u32) -> bool {
-        self.lights.get(&id).is_some_and(|c| c.pending.is_some())
+    /// Check ownership against staged changes before synchronising ECS lights.
+    pub(crate) fn has_light(&self, light_id: u32) -> bool {
+        self.light_caches.get(&light_id).is_some_and(|cache| cache.staged.is_some())
     }
 
     /// Queue a roof-only change.
-    pub fn mark_roof_dirty(&mut self, p: IVec2) {
-        if let Some(i) = self.index(p) {
-            if !self.full_sky {
-                self.dirty_sky.insert(i);
+    pub fn mark_roof_dirty(&mut self, cell: IVec2) {
+        if let Some(cell_index) = self.cell_index(cell) {
+            if !self.requires_full_rebuild {
+                self.dirty_sky_cells.insert(cell_index);
             }
 
-            self.build.mark(i);
+            self.sky_build.mark_if_scanned(cell_index);
         }
     }
 
     /// Queue a change to a wall, door or other obstruction.
-    pub fn mark_cell_dirty(&mut self, p: IVec2) {
-        self.mark_roof_dirty(p);
+    pub fn mark_cell_dirty(&mut self, changed_cell: IVec2) {
+        self.mark_roof_dirty(changed_cell);
 
         // Update cells affected by the current sun.
-        if !self.full_sky {
-            behind(p, self.sky.ray, |cell| {
-                if let Some(i) = self.index(cell) {
-                    self.dirty_sky.insert(i);
+        if !self.requires_full_rebuild {
+            visit_cells_behind(changed_cell, self.committed_sky.sun_ray, |cell| {
+                if let Some(cell_index) = self.cell_index(cell) {
+                    self.dirty_sky_cells.insert(cell_index);
                 }
             });
         }
 
-        // Repair already calculated cells affected by
-        // the upcoming sun direction.
-        if !self.build.cells.is_empty() {
-            behind(p, self.build.ray, |cell| {
-                if let Some(i) = self.index(cell) {
-                    self.build.mark(i);
+        // Repair any cells already scanned for the upcoming sun direction.
+        if !self.sky_build.scanned_cells.is_empty() {
+            visit_cells_behind(changed_cell, self.sky_build.sun_ray, |cell| {
+                if let Some(cell_index) = self.cell_index(cell) {
+                    self.sky_build.mark_if_scanned(cell_index);
                 }
             });
         }
 
-        // Invalidate affected artificial lights.
-        for (&id, cache) in &mut self.lights {
-            // Visibility weights describe the last committed source.
-            // A new or moved light will retrace during the flush.
-            if let Some(s) = cache.current {
-                let delta = (p.as_i64vec2() - s.pos.as_i64vec2()).as_vec2();
-
-                if delta.length_squared() <= s.radius * s.radius {
-                    cache.blocked_changed = true;
-                    self.dirty_lights.insert(id);
+        // Visibility weights describe the last committed source.
+        // The next flush retraces new or moved lights separately.
+        for (&light_id, cache) in &mut self.light_caches {
+            if let Some(light) = cache.committed {
+                let displacement = (changed_cell.as_i64vec2() - light.position.as_i64vec2()).as_vec2();
+                if displacement.length_squared() <= light.radius * light.radius {
+                    cache.visibility_dirty = true;
+                    self.dirty_light_ids.insert(light_id);
                 }
             }
         }
@@ -360,40 +364,43 @@ impl IlluminationGrid {
 
     /// Discard prepared sky work and request a full visibility rebuild.
     ///
-    /// Useful after large map edits.
+    /// Use this after large map edits.
     pub fn invalidate_all(&mut self) {
-        self.full_sky = true;
+        self.requires_full_rebuild = true;
+        self.dirty_sky_cells.clear();
+        self.sky_build.clear();
 
-        self.dirty_sky.clear();
-        self.build.clear();
-
-        for (&id, cache) in &mut self.lights {
-            cache.blocked_changed = true;
-            self.dirty_lights.insert(id);
+        for (&light_id, cache) in &mut self.light_caches {
+            cache.visibility_dirty = true;
+            self.dirty_light_ids.insert(light_id);
         }
     }
 
     /// Rebuild the visibility cache for one light.
-    fn trace(&self, source: Source, cache: &mut Cache, solid: &impl Fn(IVec2) -> bool, stats: &mut LightGridStats) {
+    fn trace(
+        &self,
+        source: GridLightSource,
+        cache: &mut LightCache,
+        is_solid: &impl Fn(IVec2) -> bool,
+        stats: &mut LightGridStats,
+    ) {
         stats.lights_retraced += 1;
+        cache.cell_weights.clear();
 
-        cache.weights.clear();
+        let radius_extent = Vec2::splat(source.radius.ceil()).as_ivec2();
+        let first_cell = source.position.saturating_sub(radius_extent).max(self.origin);
+        let last_cell = source.position.saturating_add(radius_extent).min(self.last_cell);
 
-        let d = Vec2::splat(source.radius.ceil()).as_ivec2();
-        let lo = source.pos.saturating_sub(d).max(self.min);
-        let hi = source.pos.saturating_add(d).min(self.max);
+        for row in first_cell.y..=last_cell.y {
+            for column in first_cell.x..=last_cell.x {
+                let cell = IVec2::new(column, row);
+                let displacement = cell - source.position;
+                let falloff = 1.0 - displacement.as_vec2().length() / source.radius;
 
-        for y in lo.y..=hi.y {
-            for x in lo.x..=hi.x {
-                let p = IVec2::new(x, y);
-                let delta = p - source.pos;
-
-                let f = 1.0 - delta.as_vec2().length() / source.radius;
-                if f > 0.0 {
+                if falloff > 0.0 {
                     stats.light_rays += 1;
-
-                    if grid_ray::is_visible(source.pos, delta, solid) {
-                        cache.weights.push((self.index(p).unwrap(), f * f));
+                    if grid_ray::is_visible(source.position, displacement, is_solid) {
+                        cache.cell_weights.push((self.cell_index(cell).unwrap(), falloff * falloff));
                     }
                 }
             }
@@ -401,153 +408,139 @@ impl IlluminationGrid {
     }
 
     /// Add or remove cached light contributions.
-    fn apply(&mut self, cache: &Cache, power: f32, add: bool) {
+    fn apply(&mut self, cache: &LightCache, power: f32, adding: bool) {
         if power == 0.0 {
             return;
         }
 
-        for &(index, weight) in &cache.weights {
-            let i = index as usize;
+        for &(stored_index, weight) in &cache.cell_weights {
+            let cell_index = stored_index as usize;
 
-            // Inputs are bounded and non-negative.
-            // Quantise each contribution before accumulation.
+            // Quantise each contribution before accumulation so removing the light reverses the exact addition.
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let amount = (f64::from(weight) * f64::from(power) * f64::from(SCALE)).round() as u64;
+            let contribution = (f64::from(weight) * f64::from(power) * f64::from(FIXED_POINT_SCALE)).round() as u64;
 
-            if add {
-                self.totals[i] += amount;
+            if adding {
+                self.artificial_totals[cell_index] += contribution;
             } else {
-                self.totals[i] -= amount;
+                self.artificial_totals[cell_index] -= contribution;
             }
         }
     }
 
-    /// Whether the requested sky still requires a full exposure update.
+    /// Check whether the requested sky still requires a full exposure update.
     ///
     /// Local edits, colour-only changes and speculative work do not count.
     #[must_use]
     pub fn sky_pending(&self) -> bool {
-        self.full_sky || self.next_sky.ray != self.sky.ray
+        self.requires_full_rebuild || self.staged_sky.sun_ray != self.committed_sky.sun_ray
     }
 
-    /// The direction used by the current gameplay samples.
+    /// Return the sun direction used by the current gameplay samples.
     #[must_use]
     pub const fn committed_sun_ray(&self) -> IVec2 {
-        self.sky.ray
+        self.committed_sky.sun_ray
     }
 
     /// Precompute a future ray without changing any gameplay samples.
     ///
     /// Call after committing the current tick.
-    /// Returns cells evaluated, including repairs.
+    /// The result counts cell evaluations, including repairs.
     ///
     /// An outstanding requested rebuild takes priority.
     /// A different prediction replaces the previous one.
     ///
-    /// Report map edits with the dirty methods.
+    /// Report map edits with [`Self::mark_cell_dirty`] or [`Self::mark_roof_dirty`].
     ///
     /// # Errors
     ///
-    /// Rejects invalid ray components as in [`Self::set_daylight`].
+    /// Ray components must satisfy the same limits as [`Self::set_daylight`].
     pub fn prepare_sky(
         &mut self,
-        ray: Vec2,
+        sun_ray: Vec2,
         budget: usize,
-        solid: impl Fn(IVec2) -> bool,
-        roof: impl Fn(IVec2) -> bool,
+        is_solid: impl Fn(IVec2) -> bool,
+        is_roofed: impl Fn(IVec2) -> bool,
     ) -> Result<usize, LightGridError> {
-        let ray = quantize(ray)?;
-
-        if self.sky_pending() || ray == self.sky.ray || budget == 0 {
+        let sun_ray = quantize_sun_ray(sun_ray)?;
+        if self.sky_pending() || sun_ray == self.committed_sky.sun_ray || budget == 0 {
             return Ok(0);
         }
 
-        Ok(self.advance_sky(ray, budget, &solid, &roof))
+        Ok(self.advance_sky(sun_ray, budget, &is_solid, &is_roofed))
     }
 
     fn advance_sky(
         &mut self,
-        ray: IVec2,
+        sun_ray: IVec2,
         budget: usize,
-        solid: &impl Fn(IVec2) -> bool,
-        roof: &impl Fn(IVec2) -> bool,
+        is_solid: &impl Fn(IVec2) -> bool,
+        is_roofed: &impl Fn(IVec2) -> bool,
     ) -> usize {
-        let build = &mut self.build;
-
-        // Start over if the requested direction differs from the direction currently being prepared.
-        if build.ray != ray {
-            build.clear();
-            build.ray = ray;
+        let sky_build = &mut self.sky_build;
+        if sky_build.sun_ray != sun_ray {
+            sky_build.clear();
+            sky_build.sun_ray = sun_ray;
         }
 
-        let sample = |i| exposure_at(self.min, self.size.x, i, ray, solid, roof);
-
-        let mut work = 0;
+        let sample_exposure = |cell_index| exposure_at(self.origin, self.size.x, cell_index, sun_ray, is_solid, is_roofed);
+        let mut evaluated_cells = 0;
 
         // Repair previously calculated cells first.
-        while work < budget
-            && let Some(i) = build.repairs.pop_first()
+        while evaluated_cells < budget
+            && let Some(cell_index) = sky_build.pending_repairs.pop_first()
         {
-            build.cells[i as usize] = sample(i);
-            work += 1;
+            sky_build.scanned_cells[cell_index as usize] = sample_exposure(cell_index);
+            evaluated_cells += 1;
         }
 
-        // Continue calculating the unprocessed cells.
-        let start = build.cells.len();
-
-        let count = self.exposure.len();
-
-        let end = start.saturating_add(budget - work).min(count);
-
-        if end > start {
+        // Spend the remaining budget on unprocessed cells.
+        let scan_start = sky_build.scanned_cells.len();
+        let cell_count = self.exposure.len();
+        let scan_end = scan_start.saturating_add(budget - evaluated_cells).min(cell_count);
+        if scan_end > scan_start {
             // Reserve once without cloning or filling the entire exposure map.
-            build.cells.reserve_exact(count - start);
-
-            let range = u32::try_from(start).unwrap()..u32::try_from(end).unwrap();
-
-            build.cells.extend(range.map(sample));
+            sky_build.scanned_cells.reserve_exact(cell_count - scan_start);
+            let scan_range = u32::try_from(scan_start).unwrap()..u32::try_from(scan_end).unwrap();
+            sky_build.scanned_cells.extend(scan_range.map(sample_exposure));
         }
 
-        work + (end - start)
+        evaluated_cells + (scan_end - scan_start)
     }
 
-    fn update_sky(&mut self, budget: usize, solid: &impl Fn(IVec2) -> bool, roof: &impl Fn(IVec2) -> bool) -> usize {
-        let count = self.exposure.len();
-
-        let mut work = 0;
+    fn update_sky(&mut self, budget: usize, is_solid: &impl Fn(IVec2) -> bool, is_roofed: &impl Fn(IVec2) -> bool) -> usize {
+        let cell_count = self.exposure.len();
+        let mut evaluated_cells = 0;
 
         if self.sky_pending() {
-            let mut target = self.next_sky;
+            let mut target_sky = self.staged_sky;
 
             // Allow an outstanding requested scan to finish when the clock advances rapidly.
-            if let Some(job) = self.build.requested
-                && budget < count
-                && target.ray != self.sky.ray
-                && target.ray != job.ray
+            if let Some(active_request) = self.sky_build.requested_sky
+                && budget < cell_count
+                && target_sky.sun_ray != self.committed_sky.sun_ray
+                && target_sky.sun_ray != active_request.sun_ray
             {
-                target = job;
+                target_sky = active_request;
             }
 
-            let matching = self.build.ray == target.ray && !self.build.cells.is_empty();
-
-            let ready = if budget >= count && !matching {
+            let scan_matches_target = self.sky_build.sun_ray == target_sky.sun_ray && !self.sky_build.scanned_cells.is_empty();
+            let sky_ready = if budget >= cell_count && !scan_matches_target {
                 // Synchronous users can rebuild directly into the existing exposure buffer.
-                for i in 0..self.size.x * self.size.y {
-                    self.exposure[i as usize] = exposure_at(self.min, self.size.x, i, target.ray, solid, roof);
+                for cell_index in 0..self.size.x * self.size.y {
+                    self.exposure[cell_index as usize] =
+                        exposure_at(self.origin, self.size.x, cell_index, target_sky.sun_ray, is_solid, is_roofed);
                 }
 
-                work = count;
-
+                evaluated_cells = cell_count;
                 true
-            } else if budget > 0 || matching {
+            } else if budget > 0 || scan_matches_target {
                 // Continue an incremental or predicted scan.
-                work = self.advance_sky(target.ray, budget, solid, roof);
+                evaluated_cells = self.advance_sky(target_sky.sun_ray, budget, is_solid, is_roofed);
+                self.sky_build.requested_sky = Some(target_sky);
 
-                self.build.requested = Some(target);
-
-                if self.build.cells.len() == count && self.build.repairs.is_empty() {
-                    mem::swap(&mut self.exposure, &mut self.build.cells);
-
+                if self.sky_build.scanned_cells.len() == cell_count && self.sky_build.pending_repairs.is_empty() {
+                    mem::swap(&mut self.exposure, &mut self.sky_build.scanned_cells);
                     true
                 } else {
                     false
@@ -557,117 +550,105 @@ impl IlluminationGrid {
             };
 
             // Publish exposure and its matching lighting conditions together.
-            if ready {
-                self.build.clear();
-
-                self.sky = target;
-                self.full_sky = false;
-
-                self.dirty_sky.clear();
+            if sky_ready {
+                self.sky_build.clear();
+                self.committed_sky = target_sky;
+                self.requires_full_rebuild = false;
+                self.dirty_sky_cells.clear();
             }
         } else {
             // Returning to the currently committed direction cancels an outstanding request.
-            if self.build.requested.is_some() {
-                self.build.clear();
+            if self.sky_build.requested_sky.is_some() {
+                self.sky_build.clear();
             }
 
             // Brightness changes require no new visibility calculations.
-            self.sky = self.next_sky;
+            self.committed_sky = self.staged_sky;
         }
 
         // Local map edits remain responsive while the next exposure map is being calculated.
-        for &i in &self.dirty_sky {
-            self.exposure[i as usize] = exposure_at(self.min, self.size.x, i, self.sky.ray, solid, roof);
-
-            work += 1;
+        for &cell_index in &self.dirty_sky_cells {
+            self.exposure[cell_index as usize] = exposure_at(
+                self.origin,
+                self.size.x,
+                cell_index,
+                self.committed_sky.sun_ray,
+                is_solid,
+                is_roofed,
+            );
+            evaluated_cells += 1;
         }
+        self.dirty_sky_cells.clear();
 
-        self.dirty_sky.clear();
-
-        work
+        evaluated_cells
     }
 
     /// Commit all staged changes immediately.
     /// Reuse any matching prepared sky.
     ///
-    /// The solid callback may receive coordinates outside the grid.
+    /// The `is_solid` callback may receive coordinates outside the grid.
     /// Return false for empty space.
-    ///
-    /// Roof queries are always in bounds.
-    pub fn flush(&mut self, solid: impl Fn(IVec2) -> bool, roof: impl Fn(IVec2) -> bool) -> LightGridStats {
-        self.flush_budgeted(usize::MAX, solid, roof)
+    /// The `is_roofed` callback only receives coordinates inside the grid.
+    pub fn flush(&mut self, is_solid: impl Fn(IVec2) -> bool, is_roofed: impl Fn(IVec2) -> bool) -> LightGridStats {
+        self.flush_budgeted(usize::MAX, is_solid, is_roofed)
     }
 
-    /// Spend at most `budget` cell evaluations on a full
-    /// sky rebuild, including repairs.
+    /// Spend at most `budget` cell evaluations on a full sky rebuild, including repairs.
     ///
-    /// Live local edits and point lights commit separately
-    /// each tick and are additional work.
+    /// Local edits and point lights commit separately each tick and may require additional work.
+    /// During initialisation and after [`Self::invalidate_all`], all exposure edits wait for the new map.
+    /// A zero budget allows a prepared map to take effect without further rebuild work.
     ///
-    /// During initialisation and after [`Self::invalidate_all`],
-    /// all exposure edits wait for the new map.
+    /// The previous sky and its light levels stay visible until the replacement is complete.
+    /// The grid finishes a requested direction before catching up to the latest one.
+    /// Returning to the current direction cancels the request.
+    /// A budget covering the entire grid forces the latest target immediately.
     ///
-    /// A zero budget permits publication of a prepared map
-    /// but does no rebuild work.
-    ///
-    /// The old sky and its levels remain visible until the
-    /// replacement is complete.
-    ///
-    /// Finish a requested direction before catching up to
-    /// the latest one. Returning to the live direction
-    /// cancels the request.
-    ///
-    /// A whole-grid budget forces the latest target
-    /// immediately.
-    ///
-    /// Callbacks follow [`Self::flush`].
+    /// The callbacks follow the same rules as [`Self::flush`].
     pub fn flush_budgeted(
         &mut self,
         budget: usize,
-        solid: impl Fn(IVec2) -> bool,
-        roof: impl Fn(IVec2) -> bool,
+        is_solid: impl Fn(IVec2) -> bool,
+        is_roofed: impl Fn(IVec2) -> bool,
     ) -> LightGridStats {
         let mut stats = LightGridStats {
-            sky_cells: self.update_sky(budget, &solid, &roof),
+            sky_cells: self.update_sky(budget, &is_solid, &is_roofed),
             ..default()
         };
 
         // Refresh artificial illumination.
-        while let Some(id) = self.dirty_lights.pop_first() {
-            let Some(mut cache) = self.lights.remove(&id) else {
+        while let Some(light_id) = self.dirty_light_ids.pop_first() {
+            let Some(mut cache) = self.light_caches.remove(&light_id) else {
                 continue;
             };
 
-            let old = cache.current;
-            let new = cache.pending;
-
-            if cache.blocked_changed || old != new {
+            let previous_light = cache.committed;
+            let staged_light = cache.staged;
+            if cache.visibility_dirty || previous_light != staged_light {
                 stats.lights_updated += 1;
 
-                // Remove the old contribution.
-                if let Some(s) = old {
-                    self.apply(&cache, s.power, false);
+                // Remove the old contribution before replacing any visibility weights.
+                if let Some(light) = previous_light {
+                    self.apply(&cache, light.power, false);
                 }
 
-                if let Some(s) = new {
-                    let moved = old.map(|o| (o.pos, o.radius)) != Some((s.pos, s.radius));
+                if let Some(light) = staged_light {
+                    let geometry_changed = previous_light.map(|previous| (previous.position, previous.radius))
+                        != Some((light.position, light.radius));
 
-                    // Only retrace when geometry changed.
-                    if moved || cache.blocked_changed {
-                        self.trace(s, &mut cache, &solid, &mut stats);
+                    // A power change alone can reuse the cached visibility weights.
+                    if geometry_changed || cache.visibility_dirty {
+                        self.trace(light, &mut cache, &is_solid, &mut stats);
                     }
-
-                    // Apply the new contribution.
-                    self.apply(&cache, s.power, true);
+                    self.apply(&cache, light.power, true);
                 }
             }
 
-            // Removed lights are dropped here.
-            if new.is_some() {
-                cache.current = new;
-                cache.blocked_changed = false;
-
-                self.lights.insert(id, cache);
+            // Only lights that remain on the grid need a cache for the next tick.
+            if staged_light.is_some() {
+                cache.committed = staged_light;
+                cache.visibility_dirty = false;
+                self.light_caches.insert(light_id, cache);
             }
         }
 

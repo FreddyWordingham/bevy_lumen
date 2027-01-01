@@ -6,8 +6,8 @@ use crate::types::{Candidate, ShadowFootprint, ShadowMesh};
 /// Reuse requires an exact match among the current spatial query results.
 #[derive(Default)]
 pub(crate) struct OverflowProbe {
-    source: Vec4,
-    heights: Vec2,
+    light_geometry: Vec4,
+    caster_heights: Vec2,
     outline: Vec<Vec2>,
 }
 
@@ -15,26 +15,35 @@ impl OverflowProbe {
     pub(crate) fn blocks(
         &mut self,
         lamp: &Candidate,
-        fp: &ShadowFootprint,
-        mesh: &mut ShadowMesh,
-        projected: &mut usize,
+        footprint: &ShadowFootprint,
+        shadow_mesh: &mut ShadowMesh,
+        projection_count: &mut usize,
     ) -> bool {
-        let source = vec4(lamp.pos.x, lamp.pos.y, lamp.light.radius, lamp.light.height);
-        let heights = vec2(fp.base, fp.top);
-        if self.source == source && self.heights == heights && self.outline == fp.points {
+        let light_geometry = vec4(
+            lamp.world_position.x,
+            lamp.world_position.y,
+            lamp.light.radius,
+            lamp.light.height,
+        );
+        let caster_heights = vec2(footprint.base_height, footprint.top_height);
+
+        if self.light_geometry == light_geometry && self.caster_heights == caster_heights && self.outline == footprint.vertices
+        {
             return true;
         }
 
-        mesh.clear();
-        mesh.point(fp, &lamp.light, lamp.pos);
-        *projected += 1;
-        if mesh.triangles.is_empty() {
+        shadow_mesh.clear();
+        shadow_mesh.point(footprint, &lamp.light, lamp.world_position);
+        *projection_count += 1;
+
+        if shadow_mesh.triangles.is_empty() {
             return false;
         }
 
-        self.source = source;
-        self.heights = heights;
-        self.outline.clone_from(&fp.points);
+        self.light_geometry = light_geometry;
+        self.caster_heights = caster_heights;
+        self.outline.clone_from(&footprint.vertices);
+
         true
     }
 }

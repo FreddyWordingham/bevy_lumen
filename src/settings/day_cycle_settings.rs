@@ -14,7 +14,7 @@ pub struct DayCycleSettings {
     /// End of daylight in [0, 1].
     pub sunset: f32,
     /// Ambient transition before sunrise and after sunset, on each side.
-    /// Zero keeps night lighting until sunrise.
+    /// Zero keeps the night lighting until sunrise.
     /// Capped at half the available night.
     pub twilight: f32,
     /// Ambient transition after sunrise and before sunset, on each side.
@@ -48,52 +48,60 @@ impl DayCycleSettings {
     /// Fraction of the cycle from sunrise to sunset, crossing zero when needed.
     #[must_use]
     pub fn daylight_fraction(&self) -> f32 {
-        let span = self.sunset - self.sunrise;
-        if span < 0.0 { 1.0 + span } else { span }
+        let daylight_span = self.sunset - self.sunrise;
+        if daylight_span < 0.0 {
+            1.0 + daylight_span
+        } else {
+            daylight_span
+        }
     }
 
     pub(crate) fn sample(&self, time: f32) -> CycleSample {
-        let day = self.daylight_fraction();
-        if day <= 0.0 || day >= 1.0 {
+        let day_length = self.daylight_fraction();
+
+        if day_length <= 0.0 || day_length >= 1.0 {
             return CycleSample {
-                height: if day <= 0.0 { -1.0 } else { 1.0 },
-                position: 0.0,
-                daylight: day,
+                normalised_height: if day_length <= 0.0 { -1.0 } else { 1.0 },
+                path_position: 0.0,
+                daylight_blend: day_length,
             };
         }
 
         // Wrap first so a large cycle count cannot swallow the sunrise offset.
         let time = if time.is_finite() { time.rem_euclid(1.0) } else { 0.5 };
-        let elapsed = (time - self.sunrise).rem_euclid(1.0);
-        let night = 1.0 - day;
-        let daytime = elapsed < day;
+        let time_since_sunrise = (time - self.sunrise).rem_euclid(1.0);
+        let night_length = 1.0 - day_length;
+        let is_daytime = time_since_sunrise < day_length;
+
         // Centre each half-orbit on its midpoint.
         // The light reaches the exact configured noon azimuth even with a steep azimuth curve.
-        let (progress, sign) = if daytime {
-            (elapsed / day, 1.0)
+        let (arc_progress, arc_sign) = if is_daytime {
+            (time_since_sunrise / day_length, 1.0)
         } else {
-            ((elapsed - day) / night, -1.0)
+            ((time_since_sunrise - day_length) / night_length, -1.0)
         };
-        let (offset, altitude) = ((progress - 0.5) * PI).sin_cos();
-        let position = sign * offset;
-        let height = sign * altitude.max(0.0);
+
+        let (horizontal_offset, vertical_offset) = ((arc_progress - 0.5) * PI).sin_cos();
+        let path_position = arc_sign * horizontal_offset;
+        let normalised_height = arc_sign * vertical_offset.max(0.0);
 
         // Convert each duration to the corresponding height on its own arc.
         // Limiting both to half an arc prevents overlaps on very short days or nights.
-        let low = (PI * (self.twilight / night).min(0.5)).sin();
-        let high = (PI * (self.daylight_fade / day).min(0.5)).sin();
-        let daylight = if low + high > 0.0 {
-            smooth((height + low) / (low + high))
-        } else if daytime {
+        let twilight_depth = (PI * (self.twilight / night_length).min(0.5)).sin();
+        let fade_height = (PI * (self.daylight_fade / day_length).min(0.5)).sin();
+
+        let daylight_blend = if twilight_depth + fade_height > 0.0 {
+            smooth((normalised_height + twilight_depth) / (twilight_depth + fade_height))
+        } else if is_daytime {
             1.0
         } else {
             0.0
         };
 
         CycleSample {
-            height,
-            position,
-            daylight,
+            normalised_height,
+            path_position,
+            daylight_blend,
         }
     }
 }

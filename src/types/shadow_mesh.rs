@@ -7,17 +7,15 @@ use crate::{
     types::{DirectionalLight, ShadowFootprint},
 };
 
-/// Accumulates shadow triangles in world metres.
+/// Accumulate shadow triangles in world metres.
 ///
-/// Clear between independent shadow masks.
+/// Clear the mesh between independent shadow masks.
 #[derive(Default)]
 pub struct ShadowMesh {
-    /// Counterclockwise triangles representing shadow coverage.
+    /// These counterclockwise triangles represent shadow coverage.
     pub triangles: Vec<[Vec2; 3]>,
-    /// Temporary projected polygon.
-    polygon: Vec<Vec3>,
-    /// Temporary clipping buffer.
-    scratch: Vec<Vec3>,
+    projected_outline: Vec<Vec3>,
+    clipping_buffer: Vec<Vec3>,
 }
 
 impl ShadowMesh {
@@ -28,116 +26,110 @@ impl ShadowMesh {
 
     /// Trace the boundary of a projected convex volume.
     ///
-    /// The facing callback determines which rim supplies each edge of the projected silhouette.
-    fn trace_outline(&mut self, points: &[Vec2], facing: impl Fn(Vec2, Vec2) -> bool, project: impl Fn(Vec2, bool) -> Vec3) {
-        self.polygon.clear();
+    /// The facing test selects the lower or upper rim for each edge of the silhouette.
+    fn trace_outline(
+        &mut self,
+        vertices: &[Vec2],
+        faces_light: impl Fn(Vec2, Vec2) -> bool,
+        project: impl Fn(Vec2, bool) -> Vec3,
+    ) {
+        self.projected_outline.clear();
+        let vertex_count = vertices.len();
+        let mut previous_edge_faces_light = faces_light(vertices[vertex_count - 1], vertices[0]);
 
-        let n = points.len();
+        for index in 0..vertex_count {
+            let vertex = vertices[index];
+            let edge_faces_light = faces_light(vertex, vertices[(index + 1) % vertex_count]);
 
-        let mut previous = facing(points[n - 1], points[0]);
-
-        for i in 0..n {
-            let p = points[i];
-
-            let near = facing(p, points[(i + 1) % n]);
-
-            // At a silhouette corner we need both
-            // the lower and upper rim.
-            if previous != near {
-                self.polygon.push(project(p, previous));
+            // Include both rims where the silhouette changes from one to the other.
+            if previous_edge_faces_light != edge_faces_light {
+                self.projected_outline.push(project(vertex, previous_edge_faces_light));
             }
-
-            self.polygon.push(project(p, near));
-
-            previous = near;
+            self.projected_outline.push(project(vertex, edge_faces_light));
+            previous_edge_faces_light = edge_faces_light;
         }
     }
 
     /// Triangulate the projected convex polygon.
-    fn append_fan(&mut self, xy: impl Fn(Vec3) -> Vec2) {
-        if self.polygon.len() < 3 {
+    fn append_fan(&mut self, to_world_xy: impl Fn(Vec3) -> Vec2) {
+        if self.projected_outline.len() < 3 {
             return;
         }
 
-        let a = xy(self.polygon[0]);
-        let mut b = xy(self.polygon[1]);
-
-        for &v in &self.polygon[2..] {
-            let c = xy(v);
-
-            let area = (b - a).perp_dot(c - a);
-
-            if area.is_finite() && area > 0.0 {
-                self.triangles.push([a, b, c]);
+        let anchor = to_world_xy(self.projected_outline[0]);
+        let mut previous = to_world_xy(self.projected_outline[1]);
+        for &vertex in &self.projected_outline[2..] {
+            let current = to_world_xy(vertex);
+            let twice_signed_area = (previous - anchor).perp_dot(current - anchor);
+            if twice_signed_area.is_finite() && twice_signed_area > 0.0 {
+                self.triangles.push([anchor, previous, current]);
             }
-
-            b = c;
+            previous = current;
         }
     }
 
     /// Append the ground shadow of a single prism under parallel rays.
-    pub fn directional(&mut self, fp: &ShadowFootprint, sun: &DirectionalLight, cap: f32) {
-        if !sun.azimuth.is_finite() || !sun.elevation.is_finite() || sun.elevation <= 0.0 || !cap.is_finite() || cap <= 0.0 {
+    pub fn directional(&mut self, footprint: &ShadowFootprint, sun: &DirectionalLight, max_shadow_length: f32) {
+        if !sun.azimuth.is_finite()
+            || !sun.elevation.is_finite()
+            || sun.elevation <= 0.0
+            || !max_shadow_length.is_finite()
+            || max_shadow_length <= 0.0
+        {
             return;
         }
 
-        let start = sun.shadow_offset(fp.base, f32::MAX);
-
-        if start.length() >= cap {
+        let base_offset = sun.shadow_offset(footprint.base_height, f32::MAX);
+        if base_offset.length() >= max_shadow_length {
             return;
         }
 
-        let end = sun.shadow_offset(fp.top, cap);
-
+        let top_offset = sun.shadow_offset(footprint.top_height, max_shadow_length);
         self.trace_outline(
-            &fp.points,
-            |a, b| (b - a).perp_dot(end - start) >= 0.0,
-            |p, near| (p + if near { start } else { end }).extend(1.0),
+            &footprint.vertices,
+            |start, end| (end - start).perp_dot(top_offset - base_offset) >= 0.0,
+            |vertex, use_base| (vertex + if use_base { base_offset } else { top_offset }).extend(1.0),
         );
-
         self.append_fan(Vec3::truncate);
     }
 
     /// Clip a homogeneous polygon against a single plane.
     fn clip_to_plane(&mut self, plane: Vec3) {
-        let Some(&last) = self.polygon.last() else {
+        let Some(&last_vertex) = self.projected_outline.last() else {
             return;
         };
 
-        self.scratch.clear();
+        self.clipping_buffer.clear();
+        let mut start = last_vertex;
+        let mut start_distance = plane.dot(start);
 
-        let mut a = last;
-        let mut da = plane.dot(a);
+        for &end in &self.projected_outline {
+            let end_distance = plane.dot(end);
 
-        for &b in &self.polygon {
-            let db = plane.dot(b);
-
-            // The edge crosses the clipping plane.
-            if (da < 0.0 && db > 0.0) || (da > 0.0 && db < 0.0) {
-                self.scratch.push((a * db - b * da) / (db - da));
+            // Insert the intersection when the edge crosses the plane.
+            if (start_distance < 0.0 && end_distance > 0.0) || (start_distance > 0.0 && end_distance < 0.0) {
+                self.clipping_buffer
+                    .push((start * end_distance - end * start_distance) / (end_distance - start_distance));
+            }
+            if end_distance >= 0.0 {
+                self.clipping_buffer.push(end);
             }
 
-            // Keep vertices inside the plane.
-            if db >= 0.0 {
-                self.scratch.push(b);
-            }
-
-            a = b;
-            da = db;
+            start = end;
+            start_distance = end_distance;
         }
 
-        mem::swap(&mut self.polygon, &mut self.scratch);
+        mem::swap(&mut self.projected_outline, &mut self.clipping_buffer);
     }
 
     /// Append a perspective shadow clipped to the square enclosing the light disk.
-    pub fn point(&mut self, fp: &ShadowFootprint, light: &PointLight, pos: Vec2) {
+    pub fn point(&mut self, footprint: &ShadowFootprint, light: &PointLight, light_position: Vec2) {
         let radius = light.radius;
         let height = light.height;
-
         if !light.shadows
-            || !pos.is_finite()
+            || !light_position.is_finite()
             || !height.is_finite()
-            || height <= fp.base
+            || height <= footprint.base_height
             || !radius.is_finite()
             || radius <= 0.0
             || radius > PointLight::MAX_RADIUS
@@ -145,39 +137,44 @@ impl ShadowMesh {
             return;
         }
 
-        let facing = |a: Vec2, b: Vec2| (a - pos).perp_dot(b - pos) < 0.0;
-
-        let pts = &fp.points;
+        let faces_light = |start: Vec2, end: Vec2| (start - light_position).perp_dot(end - light_position) < 0.0;
+        let vertices = &footprint.vertices;
 
         // A light embedded inside a solid cannot illuminate the surrounding floor.
-        if height <= fp.top && !(0..pts.len()).any(|i| facing(pts[i], pts[(i + 1) % pts.len()])) {
-            let dx = Vec2::X * radius;
-            let dy = Vec2::Y * radius;
-
-            let (a, b, c, d) = (pos - dx - dy, pos + dx - dy, pos + dx + dy, pos - dx + dy);
-
-            self.triangles.extend([[a, b, c], [a, c, d]]);
-
+        if height <= footprint.top_height
+            && !(0..vertices.len()).any(|index| faces_light(vertices[index], vertices[(index + 1) % vertices.len()]))
+        {
+            let horizontal = Vec2::X * radius;
+            let vertical = Vec2::Y * radius;
+            let bottom_left = light_position - horizontal - vertical;
+            let bottom_right = light_position + horizontal - vertical;
+            let top_right = light_position + horizontal + vertical;
+            let top_left = light_position - horizontal + vertical;
+            self.triangles
+                .extend([[bottom_left, bottom_right, top_right], [bottom_left, top_right, top_left]]);
             return;
         }
 
-        // Keep directions at infinity (w = 0) until after clipping.
-        let low = 1.0 - fp.base / height;
-        let high = (1.0 - fp.top / height).max(0.0);
-
-        self.trace_outline(pts, facing, |p, near| (p - pos).extend(if near { low } else { high }));
+        // Preserve directions at infinity with a zero homogeneous weight until clipping finishes.
+        let base_weight = 1.0 - footprint.base_height / height;
+        let top_weight = (1.0 - footprint.top_height / height).max(0.0);
+        self.trace_outline(vertices, faces_light, |vertex, use_base| {
+            (vertex - light_position).extend(if use_base { base_weight } else { top_weight })
+        });
 
         // Clip against all four sides of the square containing the light.
         for axis in [Vec2::X, Vec2::NEG_X, Vec2::Y, Vec2::NEG_Y] {
             self.clip_to_plane(axis.extend(radius));
         }
-
-        if self.polygon.iter().any(|v| !v.is_finite() || v.z <= 0.0) {
+        if self
+            .projected_outline
+            .iter()
+            .any(|vertex| !vertex.is_finite() || vertex.z <= 0.0)
+        {
             return;
         }
 
-        let limit = Vec2::splat(radius);
-
-        self.append_fan(|v| pos + (v.truncate() / v.z).clamp(-limit, limit));
+        let half_extent = Vec2::splat(radius);
+        self.append_fan(|vertex| light_position + (vertex.truncate() / vertex.z).clamp(-half_extent, half_extent));
     }
 }

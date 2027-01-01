@@ -4,12 +4,14 @@ use crate::components::PointLight;
 
 /// One visible lamp awaiting atlas placement.
 pub(crate) struct Candidate {
-    pub(crate) id: Entity,
+    pub(crate) light_entity: Entity,
     pub(crate) priority: i16,
     pub(crate) light: PointLight,
-    pub(crate) pos: Vec2,
+    pub(crate) world_position: Vec2,
     pub(crate) instance: [f32; 12],
-    pub(crate) cursor: Option<u32>,
-    pub(crate) desired: u16,
-    pub(crate) side: u16,
+
+    /// The Morton-order offset counts texels from the start of the atlas.
+    pub(crate) tile_offset: Option<u32>,
+    pub(crate) requested_size: u16,
+    pub(crate) tile_size: u16,
 }

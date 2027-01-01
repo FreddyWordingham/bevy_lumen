@@ -24,7 +24,7 @@ impl Plugin for LumenPlugin {
             app.insert_resource(lighting);
         }
 
-        // Visual shadow geometry.
+        // Update world-space outlines after Bevy propagates parent transforms.
         app.init_resource::<ShadowIndex>()
             .init_resource::<RoofIndex>()
             .configure_sets(PostUpdate, LumenPostUpdateSet::SyncCasters.after(TransformSystems::Propagate))
@@ -35,7 +35,7 @@ impl Plugin for LumenPlugin {
 
         install_renderer(app);
 
-        // Gameplay illumination grid.
+        // Stage tagged lights before the game commits its map changes.
         app.configure_sets(
             FixedUpdate,
             (LumenFixedUpdateSet::Sync, LumenFixedUpdateSet::Commit)

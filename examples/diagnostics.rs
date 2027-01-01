@@ -1,19 +1,13 @@
+//! Inspect per-camera diagnostics as lights, doors and atlas settings change.
+
 use bevy::{camera::ScalingMode, prelude::*};
 use bevy_lumen::{PointLight, prelude::*};
-
-// ----------------------------------------------------
-// Components
-// ----------------------------------------------------
 
 #[derive(Component)]
 struct Door;
 
 #[derive(Component)]
 struct Readout;
-
-// ----------------------------------------------------
-// Application
-// ----------------------------------------------------
 
 fn main() {
     App::new()
@@ -25,13 +19,8 @@ fn main() {
         .run();
 }
 
-// ----------------------------------------------------
-// Scene creation
-// ----------------------------------------------------
-
 fn setup(mut commands: Commands) {
-    // Camera.
-
+    // Start with one fixed resolution for every shadow tile.
     let camera = commands
         .spawn((
             Camera2d,
@@ -40,7 +29,6 @@ fn setup(mut commands: Commands) {
             ShadowAtlasSettings {
                 min_tile: 256,
                 max_tile: 256,
-
                 ..default()
             },
             Projection::Orthographic(OrthographicProjection {
@@ -48,85 +36,67 @@ fn setup(mut commands: Commands) {
                     min_width: 26.0,
                     min_height: 16.5,
                 },
-
                 ..OrthographicProjection::default_2d()
             }),
         ))
         .id();
 
-    // Four light colours.
-
-    let colors = [
+    let lamp_colors = [
         LinearRgba::rgb(1.0, 0.38, 0.08),
         LinearRgba::rgb(0.06, 0.59, 1.0),
         LinearRgba::rgb(0.19, 1.0, 0.52),
         LinearRgba::rgb(0.78, 0.24, 1.0),
     ];
 
-    // Two rows of four independent lighting scenes.
-
-    for (i, x) in [-9.0, -3.0, 3.0, 9.0].into_iter().enumerate() {
+    // Arrange eight independent rooms in two rows.
+    for (column, room_x) in [-9.0, -3.0, 3.0, 9.0].into_iter().enumerate() {
         for row in [1_i16, -1] {
-            let y = f32::from(row).mul_add(3.0, -0.4);
+            let room_y = f32::from(row).mul_add(3.0, -0.4);
+            let room_center = vec2(room_x, room_y);
 
-            let center = vec2(x, y);
-
-            let size = vec2(0.24, 1.65);
-
-            let moving = i == 0 && row == 1;
-
-            let mobility = if moving {
+            let wall_size = vec2(0.24, 1.65);
+            let is_door = column == 0 && row == 1;
+            let mobility = if is_door {
                 ShadowMobility::Dynamic
             } else {
                 ShadowMobility::Static
             };
 
-            // Ground.
-
             commands.spawn((
                 Sprite::from_color(Color::srgb(0.72, 0.76, 0.82), Vec2::splat(5.86)),
-                Transform::from_translation(center.extend(0.0)),
+                Transform::from_translation(room_center.extend(0.0)),
             ));
 
-            // The upper row has priority if the
-            // shadow atlas runs out of space.
-
+            // The upper row has priority if the shadow atlas runs out of space.
             commands.spawn((
-                PointLight::new(2.9, colors[i]),
+                PointLight::new(2.9, lamp_colors[column]),
                 ShadowPriority(row),
-                Transform::from_translation(center.extend(0.5)),
+                Transform::from_translation(room_center.extend(0.5)),
             ));
 
-            // Each light has an associated obstruction.
-
-            let mut wall = commands.spawn((
-                Sprite::from_color(Color::WHITE, size),
-                ShadowCaster::new(OccluderShape::Rect(size), 3.0, mobility),
+            let mut wall_entity = commands.spawn((
+                Sprite::from_color(Color::WHITE, wall_size),
+                ShadowCaster::new(OccluderShape::Rect(wall_size), 3.0, mobility),
                 ShadowReceiver::Surface,
-                Transform::from_xyz(x + f32::from(row), y, 1.0).with_rotation(Quat::from_rotation_z(0.36)),
+                Transform::from_xyz(room_x + f32::from(row), room_y, 1.0).with_rotation(Quat::from_rotation_z(0.36)),
             ));
 
-            // The upper-left obstruction is movable.
-
-            if moving {
-                wall.insert(Door);
+            // Only the upper-left room has a moving door.
+            if is_door {
+                wall_entity.insert(Door);
             }
 
             // Cover the first column with roofs.
-
-            if i == 0 {
+            if column == 0 {
                 commands.spawn((
                     Roof::new(OccluderShape::Rect(Vec2::splat(5.86))),
-                    Transform::from_translation(center.extend(0.0)),
+                    Transform::from_translation(room_center.extend(0.0)),
                 ));
             }
         }
     }
 
-    // ------------------------------------------------
-    // Diagnostic overlay
-    // ------------------------------------------------
-
+    // Display the statistics above the rooms and the controls below them.
     commands.spawn((
         UiTargetCamera(camera),
         Readout,
@@ -135,18 +105,11 @@ fn setup(mut commands: Commands) {
         TextColor(Color::srgb(0.85, 0.94, 1.0)),
         Node {
             position_type: PositionType::Absolute,
-
             left: percent(4),
-
             top: px(14),
-
             ..default()
         },
     ));
-
-    // ------------------------------------------------
-    // Instructions
-    // ------------------------------------------------
 
     commands.spawn((
         UiTargetCamera(camera),
@@ -155,128 +118,93 @@ fn setup(mut commands: Commands) {
         TextColor(Color::srgb(0.52, 0.89, 0.82)),
         Node {
             position_type: PositionType::Absolute,
-
             left: percent(4),
-
             bottom: px(14),
-
             ..default()
         },
     ));
 }
 
-// ----------------------------------------------------
-// Controls
-// ----------------------------------------------------
-
 #[allow(clippy::needless_pass_by_value)]
 fn controls(
     keys: Res<ButtonInput<KeyCode>>,
-
     time: Res<Time>,
-
-    mut moving: Local<bool>,
-
-    mut door: Single<&mut Transform, With<Door>>,
-
-    mut atlas: Single<&mut ShadowAtlasSettings>,
-
+    mut animate_door: Local<bool>,
+    mut door_transform: Single<&mut Transform, With<Door>>,
+    mut atlas_settings: Single<&mut ShadowAtlasSettings>,
     mut sky: ResMut<Lighting>,
-
     settings: Res<LightingSettings>,
 ) {
-    // Toggle continuous movement.
-
     if keys.just_pressed(KeyCode::Space) {
-        *moving = !*moving;
+        *animate_door = !*animate_door;
     }
 
-    if *moving {
-        door.rotate_z(time.delta_secs() * 1.7);
+    if *animate_door {
+        door_transform.rotate_z(time.delta_secs() * 1.7);
     }
 
     // Change intensity without changing geometry.
-
     if keys.just_pressed(KeyCode::KeyB) {
         sky.point_light_scale = if sky.point_light_scale > 0.5 { 0.25 } else { 1.0 };
     }
 
     // Force competition for atlas space.
-
     if keys.just_pressed(KeyCode::KeyO) {
-        let side = if atlas.min_tile == 256 { 1024 } else { 256 };
-
-        atlas.min_tile = side;
-
-        atlas.max_tile = side;
+        let tile_size = if atlas_settings.min_tile == 256 { 1024 } else { 256 };
+        atlas_settings.min_tile = tile_size;
+        atlas_settings.max_tile = tile_size;
     }
 
     // Toggle daytime while retaining lamp brightness.
-
     if keys.just_pressed(KeyCode::KeyD) {
-        let t = if sky.directional_light.elevation > 0.0 { 0.0 } else { 0.38 };
-
-        let scale = sky.point_light_scale;
-
-        sky.set_time(t, &settings);
-
-        sky.point_light_scale = scale;
+        let day_fraction = if sky.directional_light.elevation > 0.0 { 0.0 } else { 0.38 };
+        let lamp_scale = sky.point_light_scale;
+        sky.set_time(day_fraction, &settings);
+        sky.point_light_scale = lamp_scale;
     }
-
-    // Toggle the entire lighting pass.
 
     if keys.just_pressed(KeyCode::KeyL) {
         sky.enabled = !sky.enabled;
     }
 }
 
-// ----------------------------------------------------
-// Display public lighting statistics
-// ----------------------------------------------------
-
 #[allow(clippy::needless_pass_by_value)]
 fn display(
     stats: Res<LightingStats>,
-
     camera: Single<Entity, With<LumenCamera>>,
-
-    mut text: Single<&mut Text, With<Readout>>,
-
-    mut last: Local<Option<CameraLightingStats>>,
+    mut readout: Single<&mut Text, With<Readout>>,
+    mut previous_stats: Local<Option<CameraLightingStats>>,
 ) {
-    let current = stats.get(*camera).copied();
+    let current_stats = stats.get(*camera).copied();
 
-    // Avoid rebuilding the text when the displayed
-    // statistics have not changed.
-
-    if current == *last {
+    // Only refresh the readout when the statistics change.
+    if current_stats == *previous_stats {
         return;
     }
 
-    *last = current;
+    *previous_stats = current_stats;
 
-    let Some(s) = current else {
-        text.0 = "No lighting pass".into();
-
+    let Some(camera_stats) = current_stats else {
+        readout.0 = "No lighting pass".into();
         return;
     };
 
-    text.0 = format!(
+    readout.0 = format!(
         "LIGHTS  {}/{} drawn    {} shadowed    {} dropped       ATLAS  redrawn {}    reused {}    projections {}\n\
          SPRITES  {}/{} drawn    batches {}    bindings {}     ROOFS  {} ({} tris)    SUN  {} tris",
-        s.rendered_lights(),
-        s.visible_lights,
-        s.shadowed_lights,
-        s.dropped_lights,
-        s.atlas_tiles_redrawn,
-        s.atlas_tiles_reused,
-        s.shadow_projections,
-        s.drawn_receivers,
-        s.visible_receivers,
-        s.receiver_batches,
-        s.receiver_bind_groups,
-        s.visible_roofs,
-        s.roof_triangles,
-        s.directional_triangles,
+        camera_stats.rendered_lights(),
+        camera_stats.visible_lights,
+        camera_stats.shadowed_lights,
+        camera_stats.dropped_lights,
+        camera_stats.atlas_tiles_redrawn,
+        camera_stats.atlas_tiles_reused,
+        camera_stats.shadow_projections,
+        camera_stats.drawn_receivers,
+        camera_stats.visible_receivers,
+        camera_stats.receiver_batches,
+        camera_stats.receiver_bind_groups,
+        camera_stats.visible_roofs,
+        camera_stats.roof_triangles,
+        camera_stats.directional_triangles,
     );
 }

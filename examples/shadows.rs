@@ -1,3 +1,5 @@
+//! Inspect projected shadow triangles under a moving lamp or a directional sun.
+
 use std::f32::consts::TAU;
 
 use bevy::{
@@ -11,10 +13,10 @@ use bevy_lumen::{PointLight, prelude::*};
 
 #[derive(Resource)]
 struct Preview {
-    point: bool,
-    day: f32,
-    pos: Vec2,
-    wire: bool,
+    use_point_light: bool,
+    day_fraction: f32,
+    lamp_position: Vec2,
+    show_wireframe: bool,
 }
 
 #[derive(Component)]
@@ -25,10 +27,10 @@ fn main() {
         .add_plugins(DefaultPlugins)
         .add_plugins(LumenPlugin)
         .insert_resource(Preview {
-            point: false,
-            day: 0.35,
-            pos: vec2(0.8, 0.0),
-            wire: false,
+            use_point_light: false,
+            day_fraction: 0.35,
+            lamp_position: vec2(0.8, 0.0),
+            show_wireframe: false,
         })
         .add_systems(Startup, setup)
         .add_systems(Update, controls)
@@ -40,7 +42,7 @@ fn main() {
 }
 
 fn setup(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<ColorMaterial>>) {
-    // Use metres as world units.
+    // Show a fixed twelve-metre vertical span.
     commands.spawn((
         Camera2d,
         IsDefaultUiCamera,
@@ -50,13 +52,12 @@ fn setup(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials
         }),
     ));
 
-    // A single mesh containing all our coloured triangles.
+    // Use a single mesh for the lamp, shadows and occluder footprints.
     commands.spawn((
         Mesh2d(meshes.add(Mesh::new(PrimitiveTopology::TriangleList, default()))),
         MeshMaterial2d(materials.add(ColorMaterial::default())),
     ));
 
-    // Diagnostic information.
     commands.spawn((
         Node {
             position_type: PositionType::Absolute,
@@ -73,32 +74,30 @@ fn setup(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials
         },
     ));
 
-    // A wall taller than the point light.
+    // The left wall extends above the lamp.
     commands.spawn((
         ShadowCaster::new(OccluderShape::Rect(vec2(0.55, 3.2)), 2.8, ShadowMobility::Static),
         Transform::from_xyz(-2.6, 0.0, 0.0),
     ));
 
-    // A wall shorter than the point light.
+    // The right wall is short enough for light to reach the floor behind it.
     commands.spawn((
         ShadowCaster::new(OccluderShape::Rect(vec2(1.0, 2.0)), 1.0, ShadowMobility::Static),
         Transform::from_xyz(2.5, 0.0, 0.0),
     ));
 
-    // A rotating door.
     commands.spawn((
         Door,
         ShadowCaster::new(OccluderShape::Rect(vec2(2.2, 0.38)), 2.0, ShadowMobility::Dynamic),
         Transform::from_xyz(0.0, -2.5, 0.0).with_rotation(Quat::from_rotation_z(0.45)),
     ));
 
-    // A canopy suspended above the point light.
+    // Light from the lamp passes under both suspended shapes.
     commands.spawn((
         ShadowCaster::new(OccluderShape::Ellipse(vec2(2.0, 1.3)), 3.6, ShadowMobility::Stationary).with_base_height(2.2),
         Transform::from_xyz(-2.25, 3.4, 0.0),
     ));
 
-    // A suspended rectangle.
     commands.spawn((
         ShadowCaster::new(OccluderShape::Rect(vec2(2.0, 1.0)), 2.8, ShadowMobility::Static).with_base_height(2.5),
         Transform::from_xyz(3.5, 3.0, 0.0),
@@ -109,66 +108,63 @@ fn setup(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials
 fn controls(
     keys: Res<ButtonInput<KeyCode>>,
     time: Res<Time>,
-    mut view: ResMut<Preview>,
-    mut door: Single<&mut Transform, With<Door>>,
+    mut preview: ResMut<Preview>,
+    mut door_transform: Single<&mut Transform, With<Door>>,
     mut sky: ResMut<Lighting>,
     settings: Res<LightingSettings>,
 ) {
     use KeyCode::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, KeyD, KeyR, KeyT, Space};
 
     if keys.just_pressed(Space) {
-        view.point = !view.point;
+        preview.use_point_light = !preview.use_point_light;
     }
 
     if keys.just_pressed(KeyT) {
-        view.wire = !view.wire;
+        preview.show_wireframe = !preview.show_wireframe;
     }
 
     if keys.just_pressed(KeyD) {
         sky.dynamic_shadows = !sky.dynamic_shadows;
     }
 
-    let dt = time.delta_secs();
+    let delta_seconds = time.delta_secs();
 
     if keys.pressed(KeyR) {
-        door.rotate_z(dt);
+        door_transform.rotate_z(delta_seconds);
     }
 
-    let axis = |a, b| f32::from(keys.pressed(a)) - f32::from(keys.pressed(b));
+    let axis = |positive_key, negative_key| f32::from(keys.pressed(positive_key)) - f32::from(keys.pressed(negative_key));
+    let horizontal_input = axis(ArrowRight, ArrowLeft);
 
-    let dx = axis(ArrowRight, ArrowLeft);
-
-    if view.point {
-        let dy = axis(ArrowUp, ArrowDown);
-
-        view.pos += vec2(dx, dy) * dt * 3.0;
-
-        view.pos = view.pos.clamp(vec2(-5.0, -4.5), vec2(5.0, 4.5));
+    if preview.use_point_light {
+        let vertical_input = axis(ArrowUp, ArrowDown);
+        preview.lamp_position += vec2(horizontal_input, vertical_input) * delta_seconds * 3.0;
+        preview.lamp_position = preview.lamp_position.clamp(vec2(-5.0, -4.5), vec2(5.0, 4.5));
     } else {
-        view.day = (dx * dt).mul_add(0.12, view.day).clamp(0.26, 0.74);
-
-        sky.set_time(view.day, &settings);
+        preview.day_fraction = (horizontal_input * delta_seconds)
+            .mul_add(0.12, preview.day_fraction)
+            .clamp(0.26, 0.74);
+        sky.set_time(preview.day_fraction, &settings);
     }
 }
 
 #[allow(clippy::needless_pass_by_value, clippy::too_many_arguments)]
 fn draw(
-    view: Res<Preview>,
+    preview: Res<Preview>,
     sky: Res<Lighting>,
-    index: Res<ShadowIndex>,
+    shadow_index: Res<ShadowIndex>,
     camera: Single<&Projection, With<Camera2d>>,
-    mut active: Local<EntityHashSet>,
+    mut active_casters: Local<EntityHashSet>,
     mut shadows: Local<ShadowMesh>,
-    handle: Single<&Mesh2d>,
+    mesh_handle: Single<&Mesh2d>,
     mut meshes: ResMut<Assets<Mesh>>,
-    mut clear: ResMut<ClearColor>,
+    mut background: ResMut<ClearColor>,
     mut gizmos: Gizmos,
-    mut text: Single<&mut Text>,
+    mut readout: Single<&mut Text>,
 ) {
-    let dark = Color::srgb(0.13, 0.21, 0.30);
-    let floor = Color::srgb(0.90, 0.88, 0.80);
-
-    clear.0 = if view.point { dark } else { floor };
+    let shadow_color = Color::srgb(0.13, 0.21, 0.30);
+    let floor_color = Color::srgb(0.90, 0.88, 0.80);
+    background.0 = if preview.use_point_light { shadow_color } else { floor_color };
 
     let lamp = PointLight {
         height: 2.0,
@@ -176,108 +172,117 @@ fn draw(
         ..default()
     };
 
-    let mut positions = Vec::new();
-    let mut colors = Vec::new();
+    let mut vertex_positions = Vec::new();
+    let mut vertex_colors = Vec::new();
 
-    // Append a coloured triangle to our display mesh.
-    let mut fill = |tri: [Vec2; 3], z: f32, color: Color| {
-        positions.extend(tri.map(|p| p.extend(z).to_array()));
-
-        colors.extend([color.to_linear().to_f32_array(); 3]);
+    // Append a coloured triangle to the preview mesh.
+    let mut append_triangle = |triangle: [Vec2; 3], depth: f32, color: Color| {
+        vertex_positions.extend(triangle.map(|vertex| vertex.extend(depth).to_array()));
+        vertex_colors.extend([color.to_linear().to_f32_array(); 3]);
     };
 
     // Draw the point light's circular area of influence.
-    if view.point {
-        let rim = |i: u16| view.pos + lamp.radius * Vec2::from_angle(TAU * f32::from(i) / 96.0);
-
-        for i in 0..96 {
-            fill([view.pos, rim(i), rim(i + 1)], 0.0, Color::srgb(1.0, 0.83, 0.47));
+    if preview.use_point_light {
+        let rim_vertex = |segment: u16| preview.lamp_position + lamp.radius * Vec2::from_angle(TAU * f32::from(segment) / 96.0);
+        for segment in 0..96 {
+            append_triangle(
+                [preview.lamp_position, rim_vertex(segment), rim_vertex(segment + 1)],
+                0.0,
+                Color::srgb(1.0, 0.83, 0.47),
+            );
         }
 
-        gizmos.circle_2d(view.pos, 0.16, Color::WHITE);
-
-        gizmos.circle_2d(view.pos, 0.10, dark);
+        gizmos.circle_2d(preview.lamp_position, 0.16, Color::WHITE);
+        gizmos.circle_2d(preview.lamp_position, 0.10, shadow_color);
     }
 
     // The preview camera is fixed at the origin with no rotation.
     let Projection::Orthographic(projection) = &**camera else {
         return;
     };
-    let area = projection.area;
+    let view_bounds = projection.area;
+
     shadows.clear();
-    active.clear();
+    active_casters.clear();
 
     if sky.enabled && sky.static_shadows {
-        if view.point {
-            index.visit_point(&lamp, view.pos, sky.dynamic_shadows, |id, fp| {
-                active.insert(id);
-                shadows.point(fp, &lamp, view.pos);
-            });
+        if preview.use_point_light {
+            shadow_index.visit_point(
+                &lamp,
+                preview.lamp_position,
+                sky.dynamic_shadows,
+                |caster_entity, footprint| {
+                    active_casters.insert(caster_entity);
+                    shadows.point(footprint, &lamp, preview.lamp_position);
+                },
+            );
         } else {
             let sun = &sky.directional_light;
-            let cap = sky.max_shadow_length;
-            index.visit_directional(sun, area, cap, sky.dynamic_shadows, |id, fp| {
-                active.insert(id);
-                shadows.directional(fp, sun, cap);
-            });
+            let shadow_limit = sky.max_shadow_length;
+
+            shadow_index.visit_directional(
+                sun,
+                view_bounds,
+                shadow_limit,
+                sky.dynamic_shadows,
+                |caster_entity, footprint| {
+                    active_casters.insert(caster_entity);
+                    shadows.directional(footprint, sun, shadow_limit);
+                },
+            );
         }
     }
 
     // Draw the projected shadow triangles.
-    for &[a, b, c] in &shadows.triangles {
-        fill([a, b, c], 1.0, dark);
+    for &[vertex_a, vertex_b, vertex_c] in &shadows.triangles {
+        append_triangle([vertex_a, vertex_b, vertex_c], 1.0, shadow_color);
 
-        if view.wire {
-            gizmos.linestrip_2d([a, b, c, a], Color::srgb(0.24, 0.96, 0.92));
+        if preview.show_wireframe {
+            gizmos.linestrip_2d([vertex_a, vertex_b, vertex_c, vertex_a], Color::srgb(0.24, 0.96, 0.92));
         }
     }
 
     // Draw the occluders over their shadows.
-    index.visit_rect(area, |id, fp| {
-        let color = if active.contains(&id) {
+    shadow_index.visit_rect(view_bounds, |caster_entity, footprint| {
+        let color = if active_casters.contains(&caster_entity) {
             Color::srgb(0.94, 0.37, 0.19)
         } else {
             Color::srgb(0.54, 0.64, 0.70)
         };
-        let p = fp.vertices();
 
-        for edge in p[1..].windows(2) {
-            fill([p[0], edge[0], edge[1]], 2.0, color);
+        let vertices = footprint.vertices();
+        for edge in vertices[1..].windows(2) {
+            append_triangle([vertices[0], edge[0], edge[1]], 2.0, color);
         }
 
-        gizmos.linestrip_2d(p.iter().copied().chain([p[0]]), Color::srgb(0.33, 0.14, 0.13));
+        gizmos.linestrip_2d(vertices.iter().copied().chain([vertices[0]]), Color::srgb(0.33, 0.14, 0.13));
     });
 
     // Update the Bevy mesh.
-    let mut mesh = meshes.get_mut(&handle.0).unwrap();
+    let mut mesh = meshes.get_mut(&mesh_handle.0).unwrap();
+    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, vertex_positions);
+    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, vertex_colors);
 
-    mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, positions);
-
-    mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
-
-    // One-metre reference grid.
-    for i in -12_i16..=12 {
-        let n = f32::from(i);
-
-        let ink = Color::srgba(0.05, 0.12, 0.17, 0.12);
-
-        gizmos.line_2d(vec2(n, -6.0), vec2(n, 6.0), ink);
-
-        gizmos.line_2d(vec2(-12.0, n), vec2(12.0, n), ink);
+    // Draw a reference grid at one-metre intervals.
+    for grid_line in -12_i16..=12 {
+        let coordinate = f32::from(grid_line);
+        let grid_color = Color::srgba(0.05, 0.12, 0.17, 0.12);
+        gizmos.line_2d(vec2(coordinate, -6.0), vec2(coordinate, 6.0), grid_color);
+        gizmos.line_2d(vec2(-12.0, coordinate), vec2(12.0, coordinate), grid_color);
     }
 
     // Update the diagnostic display.
-    let mode = if view.point {
+    let light_label = if preview.use_point_light {
         String::from("POINT / 2 m")
     } else {
-        format!("SUN / {:.2}", view.day)
+        format!("SUN / {:.2}", preview.day_fraction)
     };
 
-    **text = Text::new(format!(
-        "{mode}   |   {}/{} candidates   {} rebuilt   {} triangles\nSpace light   Arrows move   R rotate   D dynamic   T mesh",
-        active.len(),
-        index.len(),
-        index.rebuilt(),
+    **readout = Text::new(format!(
+        "{light_label}   |   {}/{} candidates   {} rebuilt   {} triangles\nSpace light   Arrows move   R rotate   D dynamic   T mesh",
+        active_casters.len(),
+        shadow_index.len(),
+        shadow_index.rebuilt(),
         shadows.triangles.len()
     ));
 }

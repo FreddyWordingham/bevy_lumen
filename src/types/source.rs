@@ -4,22 +4,23 @@ use crate::components::PointLight;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Source {
-    pub(crate) xyz: Vec3,
+    /// Point lights store their position and the sun stores the displacement towards it.
+    pub(crate) position_or_direction: Vec3,
     pub(crate) radius: f32,
-    pub(crate) rgb: Vec3,
+    pub(crate) radiance: Vec3,
     pub(crate) shadows: bool,
 }
 
 impl Source {
     /// Use the same height and shadow rules on both sides of the camera edge.
-    pub(crate) fn point(light: &PointLight, pos: Vec2, rgb: Vec3) -> Self {
-        let h = light.height;
+    pub(crate) fn point(light: &PointLight, world_position: Vec2, radiance: Vec3) -> Self {
+        let emitter_height = light.height;
 
         Self {
-            xyz: pos.extend(if h.is_finite() { h } else { 0.0 }),
+            position_or_direction: world_position.extend(if emitter_height.is_finite() { emitter_height } else { 0.0 }),
             radius: light.radius,
-            rgb,
-            shadows: light.shadows && h.is_finite() && h > 0.0,
+            radiance,
+            shadows: light.shadows && emitter_height.is_finite() && emitter_height > 0.0,
         }
     }
 }

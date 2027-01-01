@@ -11,8 +11,7 @@ pub struct ShadowAtlasSettings {
     /// The effective size is limited by the render device.
     pub atlas_size: u16,
 
-    /// Policy for lights that need a tile after
-    /// all slots have been taken.
+    /// Policy for lights that need a tile after all slots have been taken.
     pub overflow: ShadowAtlasOverflow,
 
     /// Minimum tile side in texels.
@@ -51,8 +50,8 @@ impl ShadowAtlasSettings {
     /// The largest individual tile is 2048.
     pub const MAX_ATLAS_SIZE: u16 = 4096;
 
-    /// Invalid settings fall back to the defaults
-    /// for this camera.
+    /// Check the tile limits and requested resolution.
+    /// The renderer falls back to the defaults for invalid settings.
     #[must_use]
     pub const fn is_valid(self) -> bool {
         self.atlas_size.is_power_of_two()
@@ -67,8 +66,7 @@ impl ShadowAtlasSettings {
             && self.texels_per_pixel > 0.0
     }
 
-    /// Requested number of minimum-sized tiles
-    /// before device limits.
+    /// Requested number of minimum-sized tiles before device limits.
     ///
     /// Returns zero for invalid settings.
     #[must_use]
@@ -80,44 +78,42 @@ impl ShadowAtlasSettings {
         usize::from(self.atlas_size / self.min_tile).pow(2)
     }
 
-    /// Resolve settings against the render device's
-    /// maximum supported texture dimension.
-    pub(crate) fn resolved(self, limit: u32) -> Option<Self> {
-        if limit < 64 {
+    /// Resolve settings against the render device's maximum supported texture dimension.
+    pub(crate) fn resolved(self, max_texture_dimension: u32) -> Option<Self> {
+        if max_texture_dimension < 64 {
             return None;
         }
 
-        let mut s = if self.is_valid() { self } else { Self::default() };
+        let mut settings = if self.is_valid() { self } else { Self::default() };
 
-        while u32::from(s.atlas_size) > limit {
-            s.atlas_size /= 2;
+        while u32::from(settings.atlas_size) > max_texture_dimension {
+            settings.atlas_size /= 2;
         }
 
-        s.min_tile = s.min_tile.min(s.atlas_size);
-        s.max_tile = s.max_tile.min(s.atlas_size);
+        settings.min_tile = settings.min_tile.min(settings.atlas_size);
+        settings.max_tile = settings.max_tile.min(settings.atlas_size);
 
-        Some(s)
+        Some(settings)
     }
 
-    pub(crate) fn desired(self, diameter: f32, previous: Option<u16>) -> u16 {
-        let demand = diameter * self.texels_per_pixel;
+    pub(crate) fn desired(self, diameter_pixels: f32, previous_tile_size: Option<u16>) -> u16 {
+        let requested_texels = diameter_pixels * self.texels_per_pixel;
+        let mut tile_size = self.min_tile;
 
-        let mut side = self.min_tile;
-
-        while side < self.max_tile {
-            let threshold = match previous {
-                Some(old) if old > side => 0.90,
+        // Keep the current resolution until demand crosses the boundary by ten percent.
+        while tile_size < self.max_tile {
+            let resize_threshold = match previous_tile_size {
+                Some(previous_size) if previous_size > tile_size => 0.90,
                 Some(_) => 1.10,
                 None => 1.0,
             };
 
-            if demand <= f32::from(side) * threshold {
+            if requested_texels <= f32::from(tile_size) * resize_threshold {
                 break;
             }
-
-            side *= 2;
+            tile_size *= 2;
         }
 
-        side
+        tile_size
     }
 }

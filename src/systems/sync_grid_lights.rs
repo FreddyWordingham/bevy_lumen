@@ -11,51 +11,52 @@ type LightIds = HashSet<u32>;
 pub(crate) fn sync_grid_lights(
     transforms: TransformHelper,
     mut illumination_grid: ResMut<IlluminationGrid>,
-    light_q: Query<(Entity, &GridLight, &PointLight, Option<&GridLightOffset>)>,
-    mut seen: Local<LightIds>,
+    tagged_lights: Query<(Entity, &GridLight, &PointLight, Option<&GridLightOffset>)>,
+    mut seen_light_ids: Local<LightIds>,
 ) {
-    let previous = mem::take(&mut illumination_grid.synced);
+    let previous_light_ids = mem::take(&mut illumination_grid.synced_light_ids);
+    seen_light_ids.clear();
 
-    seen.clear();
+    for (entity, grid_light, point_light, offset) in &tagged_lights {
+        let light_id = grid_light.id;
 
-    for (entity, tag, light, offset) in &light_q {
-        let id = tag.id;
-
-        // A duplicate ID is ambiguous.
-        // Suppress its contribution.
-        if seen.contains(&id) {
-            illumination_grid.remove_light(id);
+        // Suppress contributions from all entities sharing a duplicate ID.
+        if seen_light_ids.contains(&light_id) {
+            illumination_grid.remove_light(light_id);
             continue;
         }
 
         // Preserve pre-existing manually managed lights.
-        if !previous.contains(&id) && illumination_grid.has_light(id) {
+        if !previous_light_ids.contains(&light_id) && illumination_grid.has_light(light_id) {
             continue;
         }
+        seen_light_ids.insert(light_id);
 
-        seen.insert(id);
-
-        let cell = transforms.compute_global_transform(entity).ok().and_then(|t| {
-            let xy = t.translation().xy().floor();
-
-            if !xy.is_finite() || xy.min_element() < -2_147_483_648.0 || xy.max_element() >= 2_147_483_648.0 {
+        // Sample the current hierarchy before Bevy propagates transforms in PostUpdate.
+        let emission_cell = transforms.compute_global_transform(entity).ok().and_then(|transform| {
+            let position = transform.translation().xy().floor();
+            if !position.is_finite() || position.min_element() < -2_147_483_648.0 || position.max_element() >= 2_147_483_648.0 {
                 return None;
             }
 
-            xy.as_ivec2().checked_add(offset.copied().unwrap_or_default().0)
+            position.as_ivec2().checked_add(offset.copied().unwrap_or_default().0)
         });
 
-        let power = tag.power.unwrap_or(light.intensity);
-
-        if cell.is_none_or(|p| illumination_grid.set_light(id, p, light.radius, power).is_err()) {
-            illumination_grid.remove_light(id);
+        let power = grid_light.power.unwrap_or(point_light.intensity);
+        if emission_cell.is_none_or(|cell| {
+            illumination_grid
+                .set_light(light_id, cell, point_light.radius, power)
+                .is_err()
+        }) {
+            illumination_grid.remove_light(light_id);
         }
     }
 
-    // Previously synchronised lights that were not seen this tick have been removed or disabled.
-    for &id in previous.difference(&seen) {
-        illumination_grid.remove_light(id);
+    // Remove lights that disappeared or became disabled since the last tick.
+    for &light_id in previous_light_ids.difference(&seen_light_ids) {
+        illumination_grid.remove_light(light_id);
     }
 
-    illumination_grid.synced = mem::replace(&mut *seen, previous);
+    // Keep ownership on the grid and reuse the previous set as scratch space next tick.
+    illumination_grid.synced_light_ids = mem::replace(&mut *seen_light_ids, previous_light_ids);
 }

@@ -21,7 +21,7 @@ pub struct Lighting {
     pub static_shadows: bool,
     /// Include optional moving shadows.
     pub dynamic_shadows: bool,
-    /// Switch off the entire render pass.
+    /// Enable the lighting pass for all cameras that opt in.
     pub enabled: bool,
 }
 
@@ -39,6 +39,7 @@ impl Lighting {
         if self.max_shadow_length.is_nan() {
             return 0.0;
         }
+
         self.max_shadow_length.clamp(0.0, Self::MAX_SHADOW_LENGTH)
     }
 
@@ -50,11 +51,15 @@ impl Lighting {
     /// Set gameplay brightness separately.
     /// Returns zero at night or for invalid sun or height inputs.
     #[must_use]
-    pub fn grid_sun_ray(&self, height: f32) -> Vec2 {
-        if !height.is_finite() || !self.directional_light.azimuth.is_finite() || !self.directional_light.elevation.is_finite() {
+    pub fn grid_sun_ray(&self, blocker_height: f32) -> Vec2 {
+        if !blocker_height.is_finite()
+            || !self.directional_light.azimuth.is_finite()
+            || !self.directional_light.elevation.is_finite()
+        {
             return Vec2::ZERO;
         }
-        -self.directional_light.shadow_offset(height, self.shadow_limit())
+
+        -self.directional_light.shadow_offset(blocker_height, self.shadow_limit())
     }
 
     /// Resample at a fractional time without resetting quality flags or the shadow length cap.
@@ -93,15 +98,21 @@ impl Lighting {
         } else {
             &LightingSettings::default()
         };
-        let phase = settings.day_cycle.sample(time);
-        let ambient = &settings.ambient_light;
-        let points = &settings.point_light;
+
+        let cycle = settings.day_cycle.sample(time);
+        let ambient_settings = &settings.ambient_light;
+        let point_light_settings = &settings.point_light;
 
         Self {
-            directional_light: settings.directional_light.sample(&phase),
-            outdoor_ambient: ambient.night_outdoor.lerp(ambient.day_outdoor, phase.daylight),
-            indoor_ambient: ambient.night_indoor.lerp(ambient.day_indoor, phase.daylight),
-            point_light_scale: (points.day_scale - points.night_scale).mul_add(phase.daylight, points.night_scale),
+            directional_light: settings.directional_light.sample(&cycle),
+            outdoor_ambient: ambient_settings
+                .night_outdoor
+                .lerp(ambient_settings.day_outdoor, cycle.daylight_blend),
+            indoor_ambient: ambient_settings
+                .night_indoor
+                .lerp(ambient_settings.day_indoor, cycle.daylight_blend),
+            point_light_scale: (point_light_settings.day_scale - point_light_settings.night_scale)
+                .mul_add(cycle.daylight_blend, point_light_settings.night_scale),
             max_shadow_length: 14.0,
             static_shadows: true,
             dynamic_shadows: true,

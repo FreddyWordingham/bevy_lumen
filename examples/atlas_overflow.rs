@@ -1,3 +1,5 @@
+//! Compare shadow priorities and overflow policies when eight lights compete for four atlas tiles.
+
 use bevy::{camera::ScalingMode, prelude::*};
 use bevy_lumen::{PointLight, prelude::*};
 
@@ -18,10 +20,7 @@ fn main() {
 }
 
 fn setup(mut commands: Commands) {
-    // --------------------------------------------------
-    // Camera
-    // --------------------------------------------------
-
+    // Use fixed tile sizes so that only four shadow maps fit at first.
     let camera = commands
         .spawn((
             Camera2d,
@@ -43,68 +42,56 @@ fn setup(mut commands: Commands) {
         ))
         .id();
 
-    // --------------------------------------------------
-    // Test rooms
-    // --------------------------------------------------
-
-    for (i, x) in [-9.0, -3.0, 3.0, 9.0].into_iter().enumerate() {
-        for (y, priority) in [(2.6, 1), (-3.4, -1)] {
-            let color = if priority > 0 {
+    // Give the four amber lights priority over the four blue lights.
+    for (column, room_x) in [-9.0, -3.0, 3.0, 9.0].into_iter().enumerate() {
+        for (room_y, priority) in [(2.6, 1), (-3.4, -1)] {
+            let lamp_color = if priority > 0 {
                 LinearRgba::rgb(1.0, 0.41, 0.07)
             } else {
                 LinearRgba::rgb(0.08, 0.62, 1.0)
             };
 
-            // Floor.
             commands.spawn((
                 Sprite::from_color(Color::srgb(0.73, 0.77, 0.82), Vec2::splat(5.86)),
-                Transform::from_xyz(x, y, 0.0),
+                Transform::from_xyz(room_x, room_y, 0.0),
             ));
 
-            // Light source.
             commands.spawn((
-                PointLight::new(3.1, color),
+                PointLight::new(3.1, lamp_color),
                 ShadowPriority(priority),
-                Transform::from_xyz(x - 0.35, y, 0.5),
+                Transform::from_xyz(room_x - 0.35, room_y, 0.5),
             ));
 
-            // Wall, or the dynamic door in the
-            // upper-left room.
-            let size = vec2(0.23, 1.65);
-
-            let door = i == 0 && priority > 0;
-
-            let mobility = if door {
+            // Only the upper-left room has a moving door.
+            let wall_size = vec2(0.23, 1.65);
+            let is_door = column == 0 && priority > 0;
+            let mobility = if is_door {
                 ShadowMobility::Dynamic
             } else {
                 ShadowMobility::Static
             };
 
-            let mut wall = commands.spawn((
-                Sprite::from_color(Color::WHITE, size),
-                ShadowCaster::new(OccluderShape::Rect(size), 3.0, mobility),
+            let mut wall_entity = commands.spawn((
+                Sprite::from_color(Color::WHITE, wall_size),
+                ShadowCaster::new(OccluderShape::Rect(wall_size), 3.0, mobility),
                 ShadowReceiver::Surface,
-                Transform::from_xyz(x + 0.55, y, 1.0),
+                Transform::from_xyz(room_x + 0.55, room_y, 1.0),
             ));
 
-            if door {
-                wall.insert(Door);
+            if is_door {
+                wall_entity.insert(Door);
             }
 
-            // This small receiver behind the wall
-            // should agree with its floor.
+            // The small receiver and the floor behind the wall should receive the same shadow.
             commands.spawn((
                 Sprite::from_color(Color::WHITE, Vec2::splat(0.42)),
                 ShadowReceiver::Surface,
-                Transform::from_xyz(x + 1.3, y, 1.0),
+                Transform::from_xyz(room_x + 1.3, room_y, 1.0),
             ));
         }
     }
 
-    // --------------------------------------------------
-    // Diagnostic display
-    // --------------------------------------------------
-
+    // Show the counters and controls on the same camera as the test rooms.
     commands.spawn((
         UiTargetCamera(camera),
         Panel,
@@ -141,40 +128,35 @@ fn setup(mut commands: Commands) {
 #[allow(clippy::needless_pass_by_value)]
 fn controls(
     keys: Res<ButtonInput<KeyCode>>,
-    mut atlas: Single<&mut ShadowAtlasSettings>,
+    mut atlas_settings: Single<&mut ShadowAtlasSettings>,
     mut priorities: Query<&mut ShadowPriority>,
-    mut door: Single<&mut Transform, With<Door>>,
-    mut moving: Local<bool>,
+    mut door_transform: Single<&mut Transform, With<Door>>,
+    mut animate_door: Local<bool>,
     time: Res<Time>,
 ) {
-    // Toggle overflow policy.
     if keys.just_pressed(KeyCode::Space) {
-        atlas.overflow = match atlas.overflow {
+        atlas_settings.overflow = match atlas_settings.overflow {
             ShadowAtlasOverflow::DropLight => ShadowAtlasOverflow::DisableShadows,
-
             ShadowAtlasOverflow::DisableShadows => ShadowAtlasOverflow::DropLight,
         };
     }
 
-    // Change the atlas resolution.
     if keys.just_pressed(KeyCode::KeyA) {
-        atlas.atlas_size = if atlas.atlas_size == 512 { 1024 } else { 512 };
+        atlas_settings.atlas_size = if atlas_settings.atlas_size == 512 { 1024 } else { 512 };
     }
 
-    // Reverse allocation priority.
     if keys.just_pressed(KeyCode::KeyP) {
         for mut priority in &mut priorities {
             priority.0 = -priority.0;
         }
     }
 
-    // Move the dynamic occluder.
     if keys.just_pressed(KeyCode::KeyM) {
-        *moving = !*moving;
+        *animate_door = !*animate_door;
     }
 
-    if *moving {
-        door.rotate_z(time.delta_secs() * 1.6);
+    if *animate_door {
+        door_transform.rotate_z(time.delta_secs() * 1.6);
     }
 }
 
@@ -183,21 +165,19 @@ fn display(
     stats: Res<LightingStats>,
     camera: Single<Entity, With<LumenCamera>>,
     mut panel: Single<&mut Text, With<Panel>>,
-    mut last: Local<Option<CameraLightingStats>>,
+    mut previous_stats: Local<Option<CameraLightingStats>>,
 ) {
-    let current = stats.get(*camera).copied();
+    let current_stats = stats.get(*camera).copied();
 
-    // Avoid rebuilding the text when the counters
-    // have not changed.
-    if current == *last {
+    // Avoid rebuilding the text when the counters have not changed.
+    if current_stats == *previous_stats {
         return;
     }
 
-    *last = current;
+    *previous_stats = current_stats;
 
-    let Some(s) = current else {
+    let Some(camera_stats) = current_stats else {
         panel.0 = "No lighting pass".into();
-
         return;
     };
 
@@ -206,16 +186,16 @@ fn display(
          {:.0}% used    redrawn {}    reused {}\n\
          LIGHTS  {}/{} drawn    shadowed {}    \
          dropped {}    fallback {}    projections {}",
-        s.atlas_size,
-        s.atlas_capacity,
-        s.atlas_utilisation() * 100.0,
-        s.atlas_tiles_redrawn,
-        s.atlas_tiles_reused,
-        s.rendered_lights(),
-        s.visible_lights,
-        s.shadowed_lights,
-        s.dropped_lights,
-        s.fallback_lights,
-        s.shadow_projections,
+        camera_stats.atlas_size,
+        camera_stats.atlas_capacity,
+        camera_stats.atlas_utilisation() * 100.0,
+        camera_stats.atlas_tiles_redrawn,
+        camera_stats.atlas_tiles_reused,
+        camera_stats.rendered_lights(),
+        camera_stats.visible_lights,
+        camera_stats.shadowed_lights,
+        camera_stats.dropped_lights,
+        camera_stats.fallback_lights,
+        camera_stats.shadow_projections,
     );
 }

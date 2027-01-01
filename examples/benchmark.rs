@@ -1,3 +1,5 @@
+//! Cycle through the renderer benchmark scenes and inspect their lighting statistics.
+
 #[path = "../benches/common/scene.rs"]
 mod scene;
 
@@ -7,49 +9,43 @@ use scene::{CASES, Scene};
 
 fn main() {
     let mut app = App::new();
-
     app.add_plugins((DefaultPlugins, LumenPlugin));
 
     let scene = Scene::new(app.world_mut());
-
-    let mut i = 0;
-
-    scene.select(app.world_mut(), CASES[i]);
+    let mut case_index = 0;
+    scene.select(app.world_mut(), CASES[case_index]);
 
     app.add_systems(Update, move |world: &mut World| {
         // Cycle through the benchmark cases.
         if world.resource::<ButtonInput<KeyCode>>().just_pressed(KeyCode::Space) {
-            i = (i + 1) % CASES.len();
-
-            scene.select(world, CASES[i]);
+            case_index = (case_index + 1) % CASES.len();
+            scene.select(world, CASES[case_index]);
         }
 
-        let angle = world.resource::<Time>().elapsed_secs() * 1.6;
+        let door_angle = world.resource::<Time>().elapsed_secs() * 1.6;
+        scene.animate(world, CASES[case_index], door_angle);
 
-        scene.animate(world, CASES[i], angle);
-
-        let stats = world
+        let camera_stats = world
             .resource::<LightingStats>()
             .get(scene.camera)
             .copied()
             .unwrap_or_default();
-
-        let title = format!(
+        let window_title = format!(
             "{:?} | {} lights | {} redrawn | \
                  {} reused | {} dropped | \
                  {} fallback | Space: next",
-            CASES[i],
-            stats.rendered_lights(),
-            stats.atlas_tiles_redrawn,
-            stats.atlas_tiles_reused,
-            stats.dropped_lights,
-            stats.fallback_lights,
+            CASES[case_index],
+            camera_stats.rendered_lights(),
+            camera_stats.atlas_tiles_redrawn,
+            camera_stats.atlas_tiles_reused,
+            camera_stats.dropped_lights,
+            camera_stats.fallback_lights,
         );
 
         if let Ok(mut window) = world.query::<&mut Window>().single_mut(world)
-            && window.title != title
+            && window.title != window_title
         {
-            window.title = title;
+            window.title = window_title;
         }
     });
 

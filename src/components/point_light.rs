@@ -7,15 +7,18 @@ use bevy::prelude::*;
 #[derive(Component, Clone, Copy, Debug)]
 #[require(Transform)]
 pub struct PointLight {
-    /// Linear RGB, alpha ignored.
+    /// Light colour in linear RGB.
+    /// The renderer ignores alpha.
     pub color: LinearRgba,
     /// Cutoff distance in metres, in (0, 2048].
     pub radius: f32,
-    /// Emitter elevation in metres. Must be positive to cast shadows.
+    /// Emitter elevation in metres.
+    /// Only lights above the ground cast shadows.
     pub height: f32,
-    /// Linear energy multiplier. Set to zero to turn off the emitter.
+    /// Linear energy multiplier.
+    /// Set to zero to turn off the emitter.
     pub intensity: f32,
-    /// False explicitly allows this light to pass through all occluders.
+    /// Set this to `false` to let light pass through all occluders.
     pub shadows: bool,
 }
 

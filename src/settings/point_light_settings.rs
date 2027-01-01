@@ -1,4 +1,5 @@
-/// Global intensity multipliers. Set both to one for constant point light intensity.
+/// Global intensity multipliers.
+/// Set both to one for constant point light intensity.
 #[derive(Clone, Copy, Debug)]
 pub struct PointLightSettings {
     /// Multiplier in full daylight.

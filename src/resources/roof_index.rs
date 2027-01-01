@@ -7,65 +7,59 @@ struct Patch {
     coverage: f32,
 }
 
-/// Cached world-space roof outlines.
-///
-/// Updated after transform propagation in
-/// [`crate::LumenPostUpdateSet::SyncCasters`].
+/// The plugin refreshes world-space roof outlines in [`crate::LumenPostUpdateSet::SyncCasters`].
 #[derive(Resource, Default)]
 pub struct RoofIndex {
     patches: Layer<Patch>,
 }
 
 impl RoofIndex {
-    pub(crate) fn sync(&mut self, id: Entity, current: Option<(&Roof, &GlobalTransform)>) {
-        if let Some((roof, transform)) = current
+    pub(crate) fn sync(&mut self, entity: Entity, current_roof: Option<(&Roof, &GlobalTransform)>) {
+        if let Some((roof, transform)) = current_roof
             && roof.coverage.is_finite()
             && roof.coverage > 0.0
             && let Some(polygon) = roof.shape.world_outline(transform)
         {
-            let area = bounds(&polygon);
-
+            let roof_bounds = bounds(&polygon);
             let patch = Patch {
                 polygon,
                 coverage: roof.coverage.min(1.0),
             };
-
-            self.patches.insert(id, patch, area);
+            self.patches.insert(entity, patch, roof_bounds);
         } else {
-            self.patches.remove(id);
+            self.patches.remove(entity);
         }
     }
 
     /// Visit roof outlines intersecting an area.
     pub(crate) fn visit(&self, area: Rect, mut visit: impl FnMut(&[Vec2], f32)) {
         self.patches.visit(area, |_, entry| {
-            visit(&entry.fp.polygon, entry.fp.coverage);
+            visit(&entry.geometry.polygon, entry.geometry.coverage);
         });
     }
 
-    /// Greatest roof coverage at a world XY position,
-    /// including boundary points.
+    /// Return the greatest roof coverage at a world XY position, including boundary points.
     ///
-    /// A position outside all roofs or with invalid
-    /// coordinates returns zero.
+    /// Invalid coordinates and positions outside all roofs return zero.
     #[must_use]
     pub fn coverage_at(&self, point: Vec2) -> f32 {
-        let mut result = 0.0;
-
-        self.visit(Rect { min: point, max: point }, |v, coverage| {
-            if coverage > result
-                && v.iter()
-                    .zip(v.iter().cycle().skip(1))
-                    .all(|(&a, &b)| (b - a).perp_dot(point - a) >= 0.0)
+        let mut strongest_coverage = 0.0;
+        self.visit(Rect { min: point, max: point }, |vertices, coverage| {
+            // A point inside the convex outline lies on or to the left of each directed edge.
+            if coverage > strongest_coverage
+                && vertices
+                    .iter()
+                    .zip(vertices.iter().cycle().skip(1))
+                    .all(|(&start, &end)| (end - start).perp_dot(point - start) >= 0.0)
             {
-                result = coverage;
+                strongest_coverage = coverage;
             }
         });
 
-        result
+        strongest_coverage
     }
 }
 
 fn bounds(points: &[Vec2]) -> Rect {
-    points.iter().fold(Rect::EMPTY, |r, &p| r.union_point(p))
+    points.iter().fold(Rect::EMPTY, |bounds, &point| bounds.union_point(point))
 }

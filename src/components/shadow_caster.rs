@@ -51,8 +51,7 @@ impl ShadowCaster {
 
     /// Project local XY into world XY.
     ///
-    /// Returns `None` for invalid heights, non-finite
-    /// coordinates and collapsed outlines.
+    /// Returns `None` for invalid heights, non-finite coordinates and collapsed outlines.
     #[must_use]
     pub fn footprint(&self, transform: &GlobalTransform) -> Option<ShadowFootprint> {
         if !self.base_height.is_finite()
@@ -64,9 +63,9 @@ impl ShadowCaster {
         }
 
         Some(ShadowFootprint {
-            points: self.shape.world_outline(transform)?,
-            base: self.base_height,
-            top: self.top_height,
+            vertices: self.shape.world_outline(transform)?,
+            base_height: self.base_height,
+            top_height: self.top_height,
         })
     }
 }

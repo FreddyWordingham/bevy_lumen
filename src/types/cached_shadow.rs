@@ -8,18 +8,18 @@ use crate::types::{Candidate, ShadowFootprint, ShadowMesh};
 ///
 /// Only the outline and heights affect projection.
 #[derive(Default)]
-struct Part {
+struct CachedCaster {
     outline: Vec<Vec2>,
-    heights: Vec2,
+    caster_heights: Vec2,
     opacity: f32,
     vertices: Vec<Vec2>,
-    seen: bool,
+    seen_this_frame: bool,
 }
 
 #[derive(Default)]
 pub(crate) struct CachedShadow {
-    source: Vec4,
-    parts: EntityHashMap<Part>,
+    light_geometry: Vec4,
+    casters: EntityHashMap<CachedCaster>,
     pub(crate) slot: Option<(u32, u16)>,
     pub(crate) dirty: bool,
 }
@@ -27,13 +27,18 @@ pub(crate) struct CachedShadow {
 impl CachedShadow {
     /// Moving the emitter invalidates all its projections.
     pub(crate) fn begin(&mut self, lamp: &Candidate) {
-        let source = vec4(lamp.pos.x, lamp.pos.y, lamp.light.radius, lamp.light.height);
+        let light_geometry = vec4(
+            lamp.world_position.x,
+            lamp.world_position.y,
+            lamp.light.radius,
+            lamp.light.height,
+        );
 
-        if self.source != source {
-            self.source = source;
+        if self.light_geometry != light_geometry {
+            self.light_geometry = light_geometry;
 
-            for part in self.parts.values_mut() {
-                part.outline.clear();
+            for cached_caster in self.casters.values_mut() {
+                cached_caster.outline.clear();
             }
 
             self.dirty = true;
@@ -44,64 +49,58 @@ impl CachedShadow {
     pub(crate) fn visit(
         &mut self,
         lamp: &Candidate,
-        id: Entity,
-        fp: &ShadowFootprint,
+        caster_entity: Entity,
+        footprint: &ShadowFootprint,
         opacity: f32,
-        mesh: &mut ShadowMesh,
+        shadow_mesh: &mut ShadowMesh,
     ) -> bool {
-        let part = self.parts.entry(id).or_default();
+        let cached_caster = self.casters.entry(caster_entity).or_default();
+        cached_caster.seen_this_frame = true;
 
-        part.seen = true;
-
-        // Opacity changes require a redraw, but the
-        // existing silhouette is still valid.
-        if part.opacity.to_bits() != opacity.to_bits() {
-            part.opacity = opacity;
-
+        // Changing opacity requires a redraw but preserves the projected silhouette.
+        if cached_caster.opacity.to_bits() != opacity.to_bits() {
+            cached_caster.opacity = opacity;
             self.dirty = true;
         }
 
-        let heights = vec2(fp.base, fp.top);
+        let caster_heights = vec2(footprint.base_height, footprint.top_height);
 
-        // Reuse the existing projection when the
-        // geometrical inputs are unchanged.
-        if part.heights == heights && part.outline == fp.points {
+        // Reuse the projection while the caster geometry stays the same.
+        if cached_caster.caster_heights == caster_heights && cached_caster.outline == footprint.vertices {
             return false;
         }
 
-        part.heights = heights;
+        cached_caster.caster_heights = caster_heights;
+        cached_caster.outline.clone_from(&footprint.vertices);
 
-        part.outline.clone_from(&fp.points);
+        shadow_mesh.clear();
+        shadow_mesh.point(footprint, &lamp.light, lamp.world_position);
 
-        mesh.clear();
-
-        mesh.point(fp, &lamp.light, lamp.pos);
-
-        part.vertices.clear();
-
-        part.vertices
-            .extend(mesh.triangles.iter().flatten().map(|&p| (p - lamp.pos) / lamp.light.radius));
+        cached_caster.vertices.clear();
+        cached_caster.vertices.extend(
+            shadow_mesh
+                .triangles
+                .iter()
+                .flatten()
+                .map(|&vertex| (vertex - lamp.world_position) / lamp.light.radius),
+        );
 
         self.dirty = true;
-
         true
     }
 
-    /// Removing a caster or moving it out of range
-    /// erases its old shadow.
+    /// Removing a caster or moving it out of range erases its old shadow.
     pub(crate) fn finish(&mut self) -> bool {
-        let before = self.parts.len();
-
-        self.parts.retain(|_, part| mem::take(&mut part.seen));
-
-        self.dirty |= before != self.parts.len();
-
-        self.parts.values().any(|part| !part.vertices.is_empty())
+        let previous_caster_count = self.casters.len();
+        self.casters
+            .retain(|_, cached_caster| mem::take(&mut cached_caster.seen_this_frame));
+        self.dirty |= previous_caster_count != self.casters.len();
+        self.casters.values().any(|cached_caster| !cached_caster.vertices.is_empty())
     }
 
     pub(crate) fn vertices(&self) -> impl Iterator<Item = (Vec2, f32)> + '_ {
-        self.parts
+        self.casters
             .values()
-            .flat_map(|part| part.vertices.iter().map(|&p| (p, part.opacity)))
+            .flat_map(|cached_caster| cached_caster.vertices.iter().map(|&vertex| (vertex, cached_caster.opacity)))
     }
 }

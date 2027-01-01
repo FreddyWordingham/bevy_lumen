@@ -18,8 +18,8 @@ pub enum LightGridError {
 }
 
 impl Display for LightGridError {
-    fn fmt(&self, f: &mut Formatter<'_>) -> Result {
-        f.write_str(match self {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> Result {
+        formatter.write_str(match self {
             Self::InvalidBounds => "invalid grid dimensions or bounds",
             Self::AllocationFailed => "could not reserve illumination grid buffers",
             Self::InvalidLight => "invalid light radius or power",

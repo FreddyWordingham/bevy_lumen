@@ -1,3 +1,5 @@
+//! Measure gameplay grid updates for idle, lamp, door, roof and sky changes.
+
 mod common;
 
 use std::{hint::black_box, time::Instant};
@@ -6,33 +8,30 @@ use bevy::prelude::*;
 use bevy_lumen::{IlluminationGrid, LightGridStats};
 use common::{Settings, report};
 
-fn measure<T>(s: &Settings, name: &str, batch: usize, mut run: impl FnMut() -> T) -> T {
-    let mut ns = Vec::with_capacity(s.samples);
+fn measure<T>(settings: &Settings, case_name: &str, batch_size: usize, mut run: impl FnMut() -> T) -> T {
+    let mut batch_times_ns = Vec::with_capacity(settings.samples);
+    let mut last_result = None;
 
-    let mut last = None;
-
-    for i in 0..s.warmup + s.samples {
+    for sample_index in 0..settings.warmup + settings.samples {
         let start = Instant::now();
-
-        for _ in 0..batch {
-            last = Some(black_box(run()));
+        for _ in 0..batch_size {
+            last_result = Some(black_box(run()));
         }
 
-        if i >= s.warmup {
-            ns.push(start.elapsed().as_nanos());
+        if sample_index >= settings.warmup {
+            batch_times_ns.push(start.elapsed().as_nanos());
         }
     }
 
-    report(name, "tick", batch, &mut ns);
+    report(case_name, "tick", batch_size, &mut batch_times_ns);
 
-    last.unwrap()
+    last_result.unwrap()
 }
 
-/// 256 lamps, 16 cells apart.
-///
-/// Only the first lamp can illuminate our test cell.
-fn lamp(id: u32) -> IVec2 {
-    (uvec2(id % 16, id / 16) * 16 + UVec2::splat(8)).as_ivec2()
+/// Place 256 lamps 16 cells apart.
+/// Only the first lamp can illuminate the test cell.
+fn lamp_cell(lamp_id: u32) -> IVec2 {
+    (uvec2(lamp_id % 16, lamp_id / 16) * 16 + UVec2::splat(8)).as_ivec2()
 }
 
 fn main() {
@@ -40,143 +39,100 @@ fn main() {
         return;
     };
 
-    // --------------------------------------------------
-    // Prepare the grid
-    // --------------------------------------------------
-
+    // Place the test cell just beyond a door east of the first lamp.
     let mut grid = IlluminationGrid::new(IVec2::ZERO, UVec2::splat(256));
+    let door_cell = lamp_cell(0) + IVec2::X;
+    let test_cell = door_cell + IVec2::X;
 
-    let door = lamp(0) + IVec2::X;
-    let cell = door + IVec2::X;
+    let westward_ray = vec2(-8.0, 0.0);
+    grid.set_daylight(1.0, 0.25, 0.125, westward_ray).unwrap();
 
-    let west = vec2(-8.0, 0.0);
-
-    grid.set_daylight(1.0, 0.25, 0.125, west).unwrap();
-
-    for id in 0..256 {
-        grid.set_light(id, lamp(id), 8.0, 1.0).unwrap();
+    for lamp_id in 0..256 {
+        grid.set_light(lamp_id, lamp_cell(lamp_id), 8.0, 1.0).unwrap();
     }
 
-    let initial = grid.flush(|_| false, |_| false);
+    let initial_stats = grid.flush(|_| false, |_| false);
+    assert_eq!((initial_stats.sky_cells, initial_stats.lights_retraced), (65_536, 256));
 
-    assert_eq!((initial.sky_cells, initial.lights_retraced), (65_536, 256),);
+    // Batch idle ticks to reduce timer overhead.
+    let stats = measure(&settings, "grid_idle", 256, || grid.flush(|_| false, |_| false));
+    assert_eq!(stats, LightGridStats::default());
 
-    // --------------------------------------------------
-    // 1. An unchanged grid
-    // --------------------------------------------------
+    // Changing lamp power should reuse all cached visibility weights.
+    let mut lamp_power = 1.0;
+    let stats = measure(&settings, "grid_power_32", 1, || {
+        lamp_power = 1.5 - lamp_power;
 
-    let s = measure(&settings, "grid_idle", 256, || grid.flush(|_| false, |_| false));
-
-    assert_eq!(s, LightGridStats::default());
-
-    // --------------------------------------------------
-    // 2. Change lamp intensity
-    // --------------------------------------------------
-
-    let mut power = 1.0;
-
-    let s = measure(&settings, "grid_power_32", 1, || {
-        power = 1.5 - power;
-
-        for id in 0..32 {
-            grid.set_light(id, lamp(id), 8.0, power).unwrap();
+        for lamp_id in 0..32 {
+            grid.set_light(lamp_id, lamp_cell(lamp_id), 8.0, lamp_power).unwrap();
         }
 
         grid.flush(|_| false, |_| false)
     });
 
-    assert_eq!((s.lights_updated, s.lights_retraced, s.light_rays,), (32, 0, 0),);
+    assert_eq!((stats.lights_updated, stats.lights_retraced, stats.light_rays), (32, 0, 0));
 
-    let lit = power * 0.75 * 0.75;
+    let lamp_contribution = lamp_power * 0.75 * 0.75;
+    assert_eq!(grid.get(test_cell), Some(1.0 + lamp_contribution));
 
-    assert_eq!(grid.get(cell), Some(1.0 + lit),);
-
-    // --------------------------------------------------
-    // 3. Change a single roof cell
-    // --------------------------------------------------
-
-    let mut covered = false;
-
-    let s = measure(&settings, "grid_roof", 64, || {
-        covered = !covered;
-
-        grid.mark_roof_dirty(cell);
-
-        grid.flush(|_| false, |p| covered && p == cell)
+    // Only the edited roof cell should need a new sky sample.
+    let mut roofed = false;
+    let stats = measure(&settings, "grid_roof", 64, || {
+        roofed = !roofed;
+        grid.mark_roof_dirty(test_cell);
+        grid.flush(|_| false, |position| roofed && position == test_cell)
     });
 
-    assert_eq!((s.sky_cells, s.lights_updated), (1, 0),);
+    assert_eq!((stats.sky_cells, stats.lights_updated), (1, 0));
+    assert_eq!(grid.sample(test_cell).unwrap().roofed, roofed);
 
-    assert_eq!(grid.sample(cell).unwrap().roofed, covered,);
-
-    // Restore the open roof.
-    grid.mark_roof_dirty(cell);
-
+    // Leave the cell uncovered for the door tests.
+    grid.mark_roof_dirty(test_cell);
     grid.flush(|_| false, |_| false);
 
-    // --------------------------------------------------
-    // 4. Open and close a door
-    // --------------------------------------------------
-
-    let mut closed = false;
-
-    let s = measure(&settings, "grid_door", 1, || {
-        closed = !closed;
-
-        grid.mark_cell_dirty(door);
-
-        grid.flush(|p| closed && p == door, |_| false)
+    // Opening or closing the door invalidates both sky and lamp visibility.
+    let mut door_closed = false;
+    let stats = measure(&settings, "grid_door", 1, || {
+        door_closed = !door_closed;
+        grid.mark_cell_dirty(door_cell);
+        grid.flush(|position| door_closed && position == door_cell, |_| false)
     });
 
-    assert_eq!((s.sky_cells, s.lights_retraced), (9, 1),);
+    assert_eq!((stats.sky_cells, stats.lights_retraced), (9, 1));
+    assert!(stats.light_rays > 0);
+    assert_eq!(
+        grid.get(test_cell),
+        Some(if door_closed { 0.25 } else { 1.0 + lamp_contribution })
+    );
 
-    assert!(s.light_rays > 0);
+    // Rebuild the full sky while alternating the sun direction.
+    // Closing the door blocks the westward ray.
+    grid.mark_cell_dirty(door_cell);
+    grid.flush(|position| position == door_cell, |_| false);
 
-    assert_eq!(grid.get(cell), Some(if closed { 0.25 } else { 1.0 + lit }),);
-
-    // --------------------------------------------------
-    // 5. Recalculate the entire sky exposure
-    // --------------------------------------------------
-
-    // Leave the door closed.
-    // Only the westward ray is obstructed.
-    grid.mark_cell_dirty(door);
-
-    grid.flush(|p| p == door, |_| false);
-
-    let mut ray = west;
-
-    let s = measure(&settings, "grid_sun_full", 1, || {
-        ray = -ray;
-
-        grid.set_daylight(1.0, 0.25, 0.125, ray).unwrap();
-
-        grid.flush(|p| p == door, |_| false)
+    let mut sun_ray = westward_ray;
+    let stats = measure(&settings, "grid_sun_full", 1, || {
+        sun_ray = -sun_ray;
+        grid.set_daylight(1.0, 0.25, 0.125, sun_ray).unwrap();
+        grid.flush(|position| position == door_cell, |_| false)
     });
 
-    assert_eq!((s.sky_cells, s.lights_updated), (65_536, 0),);
+    assert_eq!((stats.sky_cells, stats.lights_updated), (65_536, 0));
+    assert_eq!(grid.sample(test_cell).unwrap().sky_visible, sun_ray != westward_ray);
 
-    assert_eq!(grid.sample(cell).unwrap().sky_visible, ray != west,);
-
-    // --------------------------------------------------
-    // 6. Budgeted sky exposure
-    // --------------------------------------------------
-
-    let s = measure(&settings, "grid_sun_4096", 1, || {
+    // Limit each tick to 4,096 cells and keep the live direction until the new sky is ready.
+    let stats = measure(&settings, "grid_sun_4096", 1, || {
         if !grid.sky_pending() {
-            ray = -ray;
-
-            grid.set_daylight(1.0, 0.25, 0.125, ray).unwrap();
+            sun_ray = -sun_ray;
+            grid.set_daylight(1.0, 0.25, 0.125, sun_ray).unwrap();
         }
 
-        grid.flush_budgeted(4096, |p| p == door, |_| false)
+        grid.flush_budgeted(4096, |position| position == door_cell, |_| false)
     });
 
-    assert_eq!((s.sky_cells, s.lights_updated), (4096, 0),);
+    assert_eq!((stats.sky_cells, stats.lights_updated), (4096, 0));
 
-    let committed = if grid.sky_pending() { -ray } else { ray };
-
-    assert_eq!(grid.committed_sun_ray(), committed.as_ivec2(),);
-
-    assert_eq!(grid.sample(cell).unwrap().sky_visible, committed != west,);
+    let committed_ray = if grid.sky_pending() { -sun_ray } else { sun_ray };
+    assert_eq!(grid.committed_sun_ray(), committed_ray.as_ivec2());
+    assert_eq!(grid.sample(test_cell).unwrap().sky_visible, committed_ray != westward_ray);
 }

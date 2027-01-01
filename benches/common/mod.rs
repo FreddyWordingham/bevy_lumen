@@ -1,3 +1,5 @@
+//! Read benchmark options and report per-operation timings as CSV.
+
 use std::env;
 
 pub(crate) struct Settings {
@@ -7,13 +9,12 @@ pub(crate) struct Settings {
 
 impl Settings {
     pub(crate) fn read() -> Option<Self> {
-        // Cargo also runs custom harnesses under
-        // cargo test --all-targets.
-        if !env::args().any(|a| a == "--bench") {
+        // Skip the custom harness when Cargo builds it for `cargo test --all-targets`.
+        if !env::args().any(|argument| argument == "--bench") {
             return None;
         }
 
-        let (warmup, samples) = if env::args().any(|a| a == "--quick") {
+        let (warmup, samples) = if env::args().any(|argument| argument == "--quick") {
             (16, 32)
         } else {
             (64, 256)
@@ -26,14 +27,16 @@ impl Settings {
 }
 
 /// Calculate nearest-rank percentiles.
-///
 /// Each value is the total elapsed time of a single batch.
-pub(crate) fn report(case: &str, metric: &str, batch: usize, ns: &mut [u128]) {
-    ns.sort_unstable();
+pub(crate) fn report(case: &str, metric: &str, batch_size: usize, batch_times_ns: &mut [u128]) {
+    batch_times_ns.sort_unstable();
 
-    let n = ns.len();
-
-    let p = |q: usize| ns[(q * n).div_ceil(100) - 1] / batch as u128;
-
-    println!("{case},{metric},{n},{batch},{},{},{}", p(50), p(95), p(99),);
+    let sample_count = batch_times_ns.len();
+    let percentile = |rank: usize| batch_times_ns[(rank * sample_count).div_ceil(100) - 1] / batch_size as u128;
+    println!(
+        "{case},{metric},{sample_count},{batch_size},{},{},{}",
+        percentile(50),
+        percentile(95),
+        percentile(99)
+    );
 }

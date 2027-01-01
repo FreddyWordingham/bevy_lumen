@@ -10,7 +10,8 @@ use bevy::prelude::*;
 /// Remove the component to resume ordinary lighting.
 #[derive(Component, Clone, Copy, Debug, PartialEq)]
 pub struct Emissive {
-    /// 1.0 retains the artwork's brightness. Zero draws black at the sprite's original coverage.
+    /// A value of 1.0 retains the artwork's brightness.
+    /// Zero draws black at the sprite's original coverage.
     /// Negative and non-finite values become zero.
     /// Finite values are capped at 65,504.
     /// Values above one may clip on a non-HDR camera.

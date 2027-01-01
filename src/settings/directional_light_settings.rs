@@ -7,7 +7,8 @@ use crate::{
     utils::smooth,
 };
 
-/// Path and linear RGB radiance of the directional light. Angles are in radians.
+/// Path and linear RGB radiance of the directional light.
+/// Angles are in radians.
 #[derive(Clone, Copy, Debug)]
 pub struct DirectionalLightSettings {
     /// Direction towards the light halfway through daylight, counterclockwise from +X.
@@ -16,9 +17,11 @@ pub struct DirectionalLightSettings {
     /// Negative reverses the path.
     /// Zero fixes the azimuth while the elevation still changes.
     pub azimuth_sweep: f32,
-    /// Zero follows a cosine arc. Larger values concentrate rotation around noon.
+    /// Zero follows a cosine arc.
+    /// Larger values concentrate rotation around noon.
     pub azimuth_curve: f32,
-    /// Elevation at midday in [0, π/2]. Zero disables direct light.
+    /// Elevation at midday in [0, π/2].
+    /// Zero disables direct light.
     pub max_elevation: f32,
     /// Colour near the horizon, before intensity fades out.
     pub horizon_radiance: Vec3,
@@ -65,23 +68,25 @@ impl DirectionalLightSettings {
             && self.full_intensity_at <= 1.0
     }
 
-    pub(crate) fn sample(&self, phase: &CycleSample) -> DirectionalLight {
+    pub(crate) fn sample(&self, cycle: &CycleSample) -> DirectionalLight {
         // Normalise the curve so changing its shape leaves both endpoints fixed.
-        let position = if self.azimuth_curve > 0.0 {
-            (phase.position * self.azimuth_curve).atan() / self.azimuth_curve.atan()
+        let azimuth_fraction = if self.azimuth_curve > 0.0 {
+            (cycle.path_position * self.azimuth_curve).atan() / self.azimuth_curve.atan()
         } else {
-            phase.position
+            cycle.path_position
         };
-        let elevation = phase.height * self.max_elevation;
+
+        let elevation = cycle.normalised_height * self.max_elevation;
         let radiance = if elevation > 0.0 {
-            let tint = smooth(phase.height / self.peak_color_at);
-            let intensity = smooth(phase.height / self.full_intensity_at);
-            self.horizon_radiance.lerp(self.peak_radiance, tint) * intensity
+            let colour_blend = smooth(cycle.normalised_height / self.peak_color_at);
+            let intensity_scale = smooth(cycle.normalised_height / self.full_intensity_at);
+            self.horizon_radiance.lerp(self.peak_radiance, colour_blend) * intensity_scale
         } else {
             Vec3::ZERO
         };
+
         DirectionalLight {
-            azimuth: (0.5 * self.azimuth_sweep).mul_add(position, self.noon_azimuth),
+            azimuth: (0.5 * self.azimuth_sweep).mul_add(azimuth_fraction, self.noon_azimuth),
             elevation,
             radiance,
         }

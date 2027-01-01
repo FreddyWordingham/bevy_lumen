@@ -8,249 +8,220 @@ use crate::{
 };
 
 /// Largest projected diameter in physical pixels for a unit-radius light.
-pub(crate) fn unit_diameter(clip: Affine2, size: UVec2) -> f32 {
-    let x = clip.matrix2.x_axis * size.as_vec2();
-    let y = clip.matrix2.y_axis * size.as_vec2();
-    f32::midpoint((x + y.perp()).length(), (x - y.perp()).length())
+pub(crate) fn unit_diameter(world_to_clip: Affine2, target_size: UVec2) -> f32 {
+    let projected_horizontal = world_to_clip.matrix2.x_axis * target_size.as_vec2();
+    let projected_vertical = world_to_clip.matrix2.y_axis * target_size.as_vec2();
+    f32::midpoint(
+        (projected_horizontal + projected_vertical.perp()).length(),
+        (projected_horizontal - projected_vertical.perp()).length(),
+    )
 }
 
-const fn area(side: u16) -> u32 {
-    (side as u32).pow(2)
+const fn area(tile_size: u16) -> u32 {
+    (tile_size as u32).pow(2)
 }
 
 /// Map an aligned area offset to a square in Morton order.
-pub(crate) fn tile(cursor: u32, side: u16, atlas_size: u16) -> Vec3 {
-    debug_assert_eq!(cursor % area(side), 0);
+pub(crate) fn tile(texel_offset: u32, tile_size: u16, atlas_size: u16) -> Vec3 {
+    debug_assert_eq!(texel_offset % area(tile_size), 0);
+    debug_assert!(texel_offset + area(tile_size) <= area(atlas_size));
 
-    debug_assert!(cursor + area(side) <= area(atlas_size));
+    let (mut tile_x, mut tile_y, mut quadrant_size) = (0, 0, atlas_size);
 
-    let (mut x, mut y, mut span) = (0, 0, atlas_size);
-
-    while span > side {
-        span /= 2;
-
-        let quadrant = (cursor / area(span)) % 4;
+    while quadrant_size > tile_size {
+        quadrant_size /= 2;
+        let quadrant = (texel_offset / area(quadrant_size)) % 4;
 
         if quadrant & 1 != 0 {
-            x += span;
+            tile_x += quadrant_size;
         }
-
         if quadrant & 2 != 0 {
-            y += span;
+            tile_y += quadrant_size;
         }
     }
 
-    vec3(f32::from(x), f32::from(y), f32::from(side))
+    vec3(f32::from(tile_x), f32::from(tile_y), f32::from(tile_size))
 }
 
 /// Convert local coordinates to the atlas's clip space.
-pub(crate) fn local_to_atlas_space(local: Vec2, tile: Vec3, atlas_size: u16) -> Vec2 {
-    let uv = (local * vec2(0.5, -0.5) + Vec2::splat(0.5)).clamp(Vec2::ZERO, Vec2::ONE);
-    let pixel = tile.xy() + uv * tile.z;
-    pixel / f32::from(atlas_size) * vec2(2.0, -2.0) + vec2(-1.0, 1.0)
+pub(crate) fn local_to_atlas_space(light_local_position: Vec2, atlas_tile: Vec3, atlas_size: u16) -> Vec2 {
+    let tile_uv = (light_local_position * vec2(0.5, -0.5) + Vec2::splat(0.5)).clamp(Vec2::ZERO, Vec2::ONE);
+    let atlas_pixel = atlas_tile.xy() + tile_uv * atlas_tile.z;
+    atlas_pixel / f32::from(atlas_size) * vec2(2.0, -2.0) + vec2(-1.0, 1.0)
 }
 
-/// Input is in priority order.
-///
-/// Each admitted lamp already owns its minimum.
-pub(crate) fn allocate(lamps: &mut [Candidate], frame: &mut Frame, settings: ShadowAtlasSettings, dropped: usize) {
-    let state = &mut frame.atlas_state;
+/// Allocate tiles in priority order, starting each light at the minimum resolution.
+pub(crate) fn allocate(
+    candidates: &mut [Candidate],
+    frame: &mut Frame,
+    atlas_settings: ShadowAtlasSettings,
+    dropped_lights: usize,
+) {
+    let atlas_state = &mut frame.atlas_state;
+    atlas_state.requested_sizes.clear();
+    let mut free_texels = area(atlas_settings.atlas_size);
 
-    state.previous.clear();
-
-    let mut spare = area(settings.atlas_size);
-
-    // Reserve minimum tiles and retain
-    // requested resolutions.
-    for lamp in &*lamps {
-        state.previous.insert(lamp.id, lamp.desired);
-
-        spare -= area(lamp.side);
+    // Reserve minimum tiles and retain requested resolutions.
+    for lamp in &*candidates {
+        atlas_state.requested_sizes.insert(lamp.light_entity, lamp.requested_size);
+        free_texels -= area(lamp.tile_size);
     }
 
-    // Preserve Stage 6C's tiered upgrades.
-    let mut side = settings.min_tile;
-
-    while side < settings.max_tile && spare >= 3 * area(side) {
-        for lamp in &mut *lamps {
-            if lamp.side == side && lamp.desired > side {
-                lamp.side *= 2;
-
-                spare -= 3 * area(side);
-
-                if spare < 3 * area(side) {
+    // Doubling a tile's side costs three more tiles of its current size.
+    // Offer each light an upgrade before advancing to the next size.
+    let mut tier_size = atlas_settings.min_tile;
+    while tier_size < atlas_settings.max_tile && free_texels >= 3 * area(tier_size) {
+        for lamp in &mut *candidates {
+            if lamp.tile_size == tier_size && lamp.requested_size > tier_size {
+                lamp.tile_size *= 2;
+                free_texels -= 3 * area(tier_size);
+                if free_texels < 3 * area(tier_size) {
                     break;
                 }
             }
         }
-
-        side *= 2;
+        tier_size *= 2;
     }
 
-    // Release any light that is no longer admitted.
-    state.lights.retain(|id, _| state.previous.contains_key(id));
+    // Release old shadow data before placing this frame's tiles.
+    atlas_state
+        .shadow_cache
+        .retain(|light_entity, _| atlas_state.requested_sizes.contains_key(light_entity));
+    place(candidates, atlas_state, atlas_settings.atlas_size);
+    let tiles_by_size = queue_tiles(candidates, frame, frame.atlas_texture.is_some());
 
-    // Preserve compatible tile locations.
-    place(lamps, state, settings.atlas_size);
+    let atlas_state = &mut frame.atlas_state;
+    let stats = &mut frame.stats;
+    stats.atlas_size = atlas_settings.atlas_size;
+    stats.atlas_capacity = atlas_settings.capacity();
+    stats.visible_lights = frame.light_instances.len() + dropped_lights;
+    stats.shadowed_lights = candidates.len();
+    stats.dropped_lights = dropped_lights;
+    stats.shadow_projections = atlas_state.projection_count;
+    stats.atlas_tiles_redrawn = atlas_state.redraw_count;
+    stats.atlas_tiles_reused = candidates.len() - atlas_state.redraw_count;
+    stats.atlas_tiles_by_size = tiles_by_size;
+    stats.atlas_triangles = atlas_state.shadow_vertex_count / 3;
 
-    // Generate GPU work only where necessary.
-    let counts = queue_tiles(lamps, frame, frame.atlas.is_some());
+    let allocation_report = atlas_settings.log_allocations.then_some((
+        tiles_by_size,
+        dropped_lights,
+        stats.fallback_lights,
+        atlas_state.projection_count,
+        atlas_state.redraw_count,
+    ));
 
-    let state = &mut frame.atlas_state;
-
-    let counters = &mut frame.stats;
-    counters.atlas_size = settings.atlas_size;
-    counters.atlas_capacity = settings.capacity();
-    counters.visible_lights = frame.points.len() + dropped;
-    counters.shadowed_lights = lamps.len();
-    counters.dropped_lights = dropped;
-    counters.shadow_projections = state.projected;
-    counters.atlas_tiles_redrawn = state.redrawn;
-    counters.atlas_tiles_reused = lamps.len() - state.redrawn;
-    counters.atlas_tiles_by_size = counts;
-    counters.atlas_triangles = state.split / 3;
-
-    let report =
-        settings
-            .log_allocations
-            .then_some((counts, dropped, counters.fallback_lights, state.projected, state.redrawn));
-
-    if report.is_some() && report != state.last {
+    if allocation_report.is_some() && allocation_report != atlas_state.last_report {
         info!(
-            "Atlas {} [64, 128, 256, 512, 1024, 2048] = {counts:?}, dropped {dropped}, \
+            "Atlas {} [64, 128, 256, 512, 1024, 2048] = {tiles_by_size:?}, dropped {dropped_lights}, \
              fallback {}, projected {}, redraw {}, reused {}",
-            counters.atlas_size, counters.fallback_lights, state.projected, state.redrawn, counters.atlas_tiles_reused,
+            stats.atlas_size,
+            stats.fallback_lights,
+            atlas_state.projection_count,
+            atlas_state.redraw_count,
+            stats.atlas_tiles_reused,
         );
     }
-
-    state.last = report;
+    atlas_state.last_report = allocation_report;
 }
 
-/// Reserve surviving owners first within each size.
-///
-/// One flag per 64 by 64 square, expressed in the same Morton order as `tile()`.
-fn place(lamps: &mut [Candidate], state: &AtlasState, atlas_size: u16) {
-    const UNIT: usize = 64 * 64;
+/// Keep existing tile locations wherever the new sizes allow it.
+fn place(candidates: &mut [Candidate], atlas_state: &AtlasState, atlas_size: u16) {
+    // Each flag represents a 64 by 64 square in the same Morton order as `tile()`.
+    const TEXELS_PER_SLOT: usize = 64 * 64;
+    let mut slot_flags = [false; area(ShadowAtlasSettings::MAX_ATLAS_SIZE) as usize / TEXELS_PER_SLOT];
+    let occupied_slots = &mut slot_flags[..area(atlas_size) as usize / TEXELS_PER_SLOT];
 
-    let mut slots = [false; area(ShadowAtlasSettings::MAX_ATLAS_SIZE) as usize / UNIT];
-    let used = &mut slots[..area(atlas_size) as usize / UNIT];
-
-    // Larger squares must be placed first.
-    lamps.sort_unstable_by_key(|l| (Reverse(l.side), l.id));
-
-    // Process lights with equal tile sizes together.
-    for group in lamps.chunk_by_mut(|a, b| a.side == b.side) {
-        let step = area(group[0].side) as usize / UNIT;
+    // Placing large tiles first keeps the remaining space usable by smaller ones.
+    candidates.sort_unstable_by_key(|lamp| (Reverse(lamp.tile_size), lamp.light_entity));
+    for size_group in candidates.chunk_by_mut(|left, right| left.tile_size == right.tile_size) {
+        let slots_per_tile = area(size_group[0].tile_size) as usize / TEXELS_PER_SLOT;
 
         // Retain compatible previous allocations.
-        for lamp in &mut *group {
-            lamp.cursor = None;
+        for lamp in &mut *size_group {
+            lamp.tile_offset = None;
 
-            if let Some((old, side)) = state.lights[&lamp.id].slot
-                && side == lamp.side
+            if let Some((previous_offset, previous_size)) = atlas_state.shadow_cache[&lamp.light_entity].slot
+                && previous_size == lamp.tile_size
             {
-                let start = old as usize / UNIT;
-
-                let Some(block) = used.get_mut(start..start + step) else {
+                let first_slot = previous_offset as usize / TEXELS_PER_SLOT;
+                let Some(tile_slots) = occupied_slots.get_mut(first_slot..first_slot + slots_per_tile) else {
                     continue;
                 };
 
-                if !block.contains(&true) {
-                    block.fill(true);
-
-                    lamp.cursor = Some(old);
+                if !tile_slots.contains(&true) {
+                    tile_slots.fill(true);
+                    lamp.tile_offset = Some(previous_offset);
                 }
             }
         }
 
-        // Find unused aligned regions of this size.
-        let mut free = used
-            .chunks_exact_mut(step)
+        // Assign the remaining lights to free regions aligned to this tile size.
+        let mut free_tiles = occupied_slots
+            .chunks_exact_mut(slots_per_tile)
             .enumerate()
-            .filter(|(_, block)| !block.contains(&true));
+            .filter(|(_, tile_slots)| !tile_slots.contains(&true));
 
-        // Assign the remaining lights.
-        for lamp in group.iter_mut().filter(|l| l.cursor.is_none()) {
-            let (i, block) = free.next().expect("admitted squares fit");
-
-            block.fill(true);
-
-            lamp.cursor = Some(u32::try_from(i).unwrap() * area(lamp.side));
+        for lamp in size_group.iter_mut().filter(|lamp| lamp.tile_offset.is_none()) {
+            let (tile_index, tile_slots) = free_tiles.next().expect("admitted squares fit");
+            tile_slots.fill(true);
+            lamp.tile_offset = Some(u32::try_from(tile_index).unwrap() * area(lamp.tile_size));
         }
     }
 }
 
-/// Prepare data for a full redraw, a partial redraw,
-/// or a cache hit.
-fn queue_tiles(lamps: &mut [Candidate], frame: &mut Frame, has_texture: bool) -> [usize; 6] {
-    let state = &mut frame.atlas_state;
+/// Prepare data for a full redraw, a partial redraw, or a cache hit.
+fn queue_tiles(candidates: &mut [Candidate], frame: &mut Frame, has_texture: bool) -> [usize; 6] {
+    let atlas_state = &mut frame.atlas_state;
+    // A missing texture or previously skipped rendering pass requires a complete refresh.
+    let redraw_all = atlas_state.redraw_pending || !has_texture;
+    let mut tiles_by_size = [0; 6];
+    atlas_state.redraw_count = 0;
 
-    // A missing texture or previously skipped rendering
-    // pass requires a complete refresh.
-    let refresh = state.pending || !has_texture;
+    for lamp in &mut *candidates {
+        let tile_offset = lamp.tile_offset.expect("placed tile");
+        let atlas_tile = tile(tile_offset, lamp.tile_size, frame.atlas_size);
+        let cached_shadow = atlas_state.shadow_cache.get_mut(&lamp.light_entity).unwrap();
+        let tile_assignment = Some((tile_offset, lamp.tile_size));
 
-    let mut counts = [0; 6];
+        // A tile relocation or resolution change invalidates its GPU contents.
+        cached_shadow.dirty |= redraw_all || cached_shadow.slot != tile_assignment;
+        cached_shadow.slot = tile_assignment;
 
-    state.redrawn = 0;
-
-    for lamp in &mut *lamps {
-        let cursor = lamp.cursor.expect("placed tile");
-
-        let rect = tile(cursor, lamp.side, frame.atlas_size);
-
-        let cache = state.lights.get_mut(&lamp.id).unwrap();
-
-        let slot = Some((cursor, lamp.side));
-
-        // A tile relocation or resolution change
-        // invalidates its GPU contents.
-        cache.dirty |= refresh || cache.slot != slot;
-
-        cache.slot = slot;
-
-        if cache.dirty {
-            state.redrawn += 1;
-
-            for (local, opacity) in cache.vertices() {
-                let p = local_to_atlas_space(local, rect, frame.atlas_size);
-
-                frame.atlas_vertices.push([p.x, p.y, opacity]);
+        if cached_shadow.dirty {
+            atlas_state.redraw_count += 1;
+            for (light_local_position, opacity) in cached_shadow.vertices() {
+                let atlas_position = local_to_atlas_space(light_local_position, atlas_tile, frame.atlas_size);
+                frame.atlas_vertices.push([atlas_position.x, atlas_position.y, opacity]);
             }
         }
 
-        counts[lamp.side.ilog2() as usize - 6] += 1;
+        tiles_by_size[lamp.tile_size.ilog2() as usize - 6] += 1;
 
-        // Every light still needs an instance,
-        // including those with cached shadow maps.
-        lamp.instance[9..].copy_from_slice(&rect.to_array());
-
-        frame.points.push(lamp.instance);
+        // Cache hits still need a light instance pointing at the existing tile.
+        lamp.instance[9..].copy_from_slice(&atlas_tile.to_array());
+        frame.light_instances.push(lamp.instance);
     }
 
-    // Record the end of the actual shadow geometry.
-    state.split = frame.atlas_vertices.len();
+    // The draw pass clears dirty tiles before drawing the new shadow geometry.
+    atlas_state.shadow_vertex_count = frame.atlas_vertices.len();
+    atlas_state.redraw_pending = atlas_state.redraw_count > 0;
+    let partial_redraw = atlas_state.redraw_count < candidates.len();
 
-    state.pending = state.redrawn > 0;
+    // Full redraws clear the texture in one operation and need no clearing quads.
+    for lamp in &*candidates {
+        let cached_shadow = atlas_state.shadow_cache.get_mut(&lamp.light_entity).unwrap();
 
-    let partial = state.redrawn < lamps.len();
-
-    // Append zero-opacity clearing quads for
-    // partial atlas updates.
-    for lamp in &*lamps {
-        let cache = state.lights.get_mut(&lamp.id).unwrap();
-
-        if partial && cache.dirty {
-            let rect = Vec3::from_slice(&lamp.instance[9..]);
-
-            for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
-                let p = local_to_atlas_space(vec2(x, y), rect, frame.atlas_size);
-
-                frame.atlas_vertices.push([p.x, p.y, 0.0]);
+        if partial_redraw && cached_shadow.dirty {
+            let atlas_tile = Vec3::from_slice(&lamp.instance[9..]);
+            for (corner_x, corner_y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+                let atlas_position = local_to_atlas_space(vec2(corner_x, corner_y), atlas_tile, frame.atlas_size);
+                frame.atlas_vertices.push([atlas_position.x, atlas_position.y, 0.0]);
             }
         }
 
-        cache.dirty = false;
+        cached_shadow.dirty = false;
     }
 
-    counts
+    tiles_by_size
 }

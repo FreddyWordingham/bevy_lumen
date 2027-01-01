@@ -38,7 +38,6 @@ impl Roof {
     #[must_use]
     pub const fn with_coverage(mut self, coverage: f32) -> Self {
         self.coverage = coverage;
-
         self
     }
 }

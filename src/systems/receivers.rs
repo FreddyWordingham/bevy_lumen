@@ -36,303 +36,292 @@ pub(crate) struct Receivers<'w, 's> {
 }
 
 impl Receivers<'_, '_> {
-    fn owner(&self, id: Entity) -> Entity {
-        self.owners.get(id).map_or(id, |owner| owner.0)
+    fn owner(&self, entity: Entity) -> Entity {
+        self.owners.get(entity).map_or(entity, |owner| owner.0)
     }
 
-    /// Store a light followed by only the foreign
-    /// prisms that can block its rays.
+    /// Write the light and its potential blockers in the order expected by the receiver shader.
     #[allow(clippy::cast_precision_loss)]
-    fn source(&self, b: &mut ReceiverBatch, index: &ShadowIndex, owner: Entity, area: Rect, light: Source, dynamic: bool) {
-        b.rays.push(light.xyz.extend(light.radius).to_array());
-
-        let header = b.rays.push(light.rgb.extend(0.0).to_array());
+    fn push_light_record(
+        &self,
+        batch: &mut ReceiverBatch,
+        shadow_index: &ShadowIndex,
+        owner: Entity,
+        ray_bounds: Rect,
+        light: Source,
+        include_dynamic: bool,
+    ) {
+        batch
+            .light_records
+            .push(light.position_or_direction.extend(light.radius).to_array());
+        let radiance_row = batch.light_records.push(light.radiance.extend(0.0).to_array());
 
         if light.shadows {
-            index.visit_rect(area, |id, fp| {
-                // The critical ownership test.
-                if self.owner(id) == owner {
+            shadow_index.visit_rect(ray_bounds, |caster_entity, footprint| {
+                // A sprite never receives shadows from its own caster entities.
+                if self.owner(caster_entity) == owner {
                     return;
                 }
 
-                let Ok(c) = self.casters.get(id) else {
+                let Ok(caster) = self.casters.get(caster_entity) else {
                     return;
                 };
-
-                if !dynamic && c.mobility == ShadowMobility::Dynamic {
+                if !include_dynamic && caster.mobility == ShadowMobility::Dynamic {
                     return;
                 }
 
-                // Upload each caster outline only once.
-                let first = *b.starts.entry(id).or_insert_with(|| {
-                    let v = fp.vertices();
+                // Share each caster outline across all lights and receivers in this batch.
+                let outline_offset = *batch.outline_offsets.entry(caster_entity).or_insert_with(|| {
+                    let vertices = footprint.vertices();
+                    let outline_start = batch.caster_planes.push([vertices.len() as f32, 0.0, 0.0, 0.0]);
 
-                    let start = b.planes.push([v.len() as f32, 0.0, 0.0, 0.0]);
-
-                    for (&a, &z) in v.iter().zip(v.iter().cycle().skip(1)) {
-                        let n = (z - a).perp();
-
-                        b.planes.push([n.x, n.y, a.x, a.y]);
+                    for (&edge_start, &edge_end) in vertices.iter().zip(vertices.iter().cycle().skip(1)) {
+                        let inward_normal = (edge_end - edge_start).perp();
+                        batch
+                            .caster_planes
+                            .push([inward_normal.x, inward_normal.y, edge_start.x, edge_start.y]);
                     }
 
-                    start
+                    outline_start
                 });
 
-                b.rays.push([fp.base, fp.top, c.opacity.clamp(0.0, 1.0), first as f32]);
+                batch.light_records.push([
+                    footprint.base_height,
+                    footprint.top_height,
+                    caster.opacity.clamp(0.0, 1.0),
+                    outline_offset as f32,
+                ]);
             });
         }
 
-        let end = b.rays.len() as f32;
-
-        b.rays.values_mut()[header][3] = end;
+        // The last component tells the shader where the next light begins.
+        let next_light_row = batch.light_records.len() as f32;
+        batch.light_records.values_mut()[radiance_row][3] = next_light_row;
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn lighting(
+    fn prepare_lighting(
         &self,
         batch: &mut ReceiverBatch,
-        index: &ShadowIndex,
-        sky: &Lighting,
+        shadow_index: &ShadowIndex,
+        lighting: &Lighting,
         owner: Entity,
-        area: Rect,
-        mode: ShadowReceiver,
-        height: f32,
-        lights: &LightIndex,
-        anchor_start: usize,
+        sample_bounds: Rect,
+        receiver_mode: ShadowReceiver,
+        receiver_height: f32,
+        light_index: &LightIndex,
+        first_anchor_only_light: usize,
     ) {
-        let shadows = sky.static_shadows && mode != ShadowReceiver::NoShadows;
+        let cast_shadows = lighting.static_shadows && receiver_mode != ShadowReceiver::NoShadows;
+        let sun = lighting.directional_light;
 
-        let sun = sky.directional_light;
-
-        // ------------------------------------------------
-        // Directional sunlight
-        // ------------------------------------------------
-
+        // Extend the receiver bounds towards the sun to include offscreen blockers.
         if sun.elevation > 0.0 && sun.azimuth.is_finite() {
-            let cap = sky.shadow_limit();
-
-            let d = Vec2::from_angle(sun.azimuth) * cap;
-
-            let region = area.union(Rect::from_corners(area.min + d, area.max + d));
-
-            let source = Source {
-                xyz: d.extend(cap * sun.slope()),
-
+            let max_shadow_length = lighting.shadow_limit();
+            let sun_offset = Vec2::from_angle(sun.azimuth) * max_shadow_length;
+            let ray_bounds = sample_bounds.union(Rect::from_corners(
+                sample_bounds.min + sun_offset,
+                sample_bounds.max + sun_offset,
+            ));
+            let sun_source = Source {
+                position_or_direction: sun_offset.extend(max_shadow_length * sun.slope()),
                 radius: 0.0,
-
-                rgb: sun.radiance,
-
-                shadows: shadows && cap > 0.0,
+                radiance: sun.radiance,
+                shadows: cast_shadows && max_shadow_length > 0.0,
             };
-
-            self.source(batch, index, owner, region, source, sky.dynamic_shadows);
+            self.push_light_record(batch, shadow_index, owner, ray_bounds, sun_source, lighting.dynamic_shadows);
         }
 
-        // ------------------------------------------------
-        // Point lights
-        // ------------------------------------------------
-
-        let min_z = if matches!(mode, ShadowReceiver::Top { .. }) {
-            height
+        // Only top faces reject lights below the receiving surface.
+        let min_light_height = if matches!(receiver_mode, ShadowReceiver::Top { .. }) {
+            receiver_height
         } else {
             f32::NEG_INFINITY
         };
 
-        lights.visit(area, min_z, |i| {
-            // Only anchored receivers can use
-            // offscreen-only lamps.
-            if i >= anchor_start && mode != ShadowReceiver::Anchored {
+        light_index.visit(sample_bounds, min_light_height, |lamp_index| {
+            // Lights beyond the camera bounds can still reach an offscreen anchor.
+            if lamp_index >= first_anchor_only_light && receiver_mode != ShadowReceiver::Anchored {
                 return;
             }
 
-            let mut lamp = batch.lamps[i];
-
-            // Individual height rejection.
-            if lamp.xyz.z < min_z {
+            let mut lamp = batch.lamps[lamp_index];
+            if lamp.position_or_direction.z < min_light_height {
                 return;
             }
 
-            let pos = lamp.xyz.xy();
-
-            let nearest = pos.clamp(area.min, area.max);
-
-            // Exact circle-versus-rectangle test.
-            if pos.distance_squared(nearest) >= lamp.radius * lamp.radius {
+            let lamp_position = lamp.position_or_direction.xy();
+            let nearest_point = lamp_position.clamp(sample_bounds.min, sample_bounds.max);
+            if lamp_position.distance_squared(nearest_point) >= lamp.radius * lamp.radius {
                 return;
             }
 
-            lamp.shadows &= shadows;
-
-            self.source(batch, index, owner, area.union_point(pos), lamp, sky.dynamic_shadows);
+            lamp.shadows &= cast_shadows;
+            self.push_light_record(
+                batch,
+                shadow_index,
+                owner,
+                sample_bounds.union_point(lamp_position),
+                lamp,
+                lighting.dynamic_shadows,
+            );
         });
     }
 
-    fn region(&self, sprite: &Sprite) -> Option<(Vec2, Vec2, Vec2)> {
-        let pixels = self.images.as_ref()?.get(&sprite.image)?.size().as_vec2();
-
-        let atlas = match &sprite.texture_atlas {
-            Some(a) => a.texture_rect(self.layouts.as_ref()?)?.as_rect(),
-
-            None => Rect::from_corners(Vec2::ZERO, pixels),
+    /// Resolve sprite size and signed UV extents after cropping and flipping.
+    fn sprite_region(&self, sprite: &Sprite) -> Option<(Vec2, Vec2, Vec2)> {
+        let image_size = self.images.as_ref()?.get(&sprite.image)?.size().as_vec2();
+        let atlas_rect = match &sprite.texture_atlas {
+            Some(texture_atlas) => texture_atlas.texture_rect(self.layouts.as_ref()?)?.as_rect(),
+            None => Rect::from_corners(Vec2::ZERO, image_size),
         };
 
-        let rect = sprite
-            .rect
-            .map_or(atlas, |r| Rect::from_corners(atlas.min + r.min, atlas.min + r.max));
+        // A custom crop is relative to the atlas entry.
+        let source_rect = sprite.rect.map_or(atlas_rect, |crop_rect| {
+            Rect::from_corners(atlas_rect.min + crop_rect.min, atlas_rect.min + crop_rect.max)
+        });
+        let sprite_size = sprite.custom_size.unwrap_or_else(|| source_rect.size());
 
-        let size = sprite.custom_size.unwrap_or_else(|| rect.size());
-
-        let mut uv = rect.min / pixels;
-
-        let mut span = rect.size() / pixels;
+        let mut uv_origin = source_rect.min / image_size;
+        let mut uv_size = source_rect.size() / image_size;
 
         if sprite.flip_x {
-            uv.x += span.x;
-            span.x = -span.x;
+            uv_origin.x += uv_size.x;
+            uv_size.x = -uv_size.x;
         }
 
         if sprite.flip_y {
-            uv.y += span.y;
-            span.y = -span.y;
+            uv_origin.y += uv_size.y;
+            uv_size.y = -uv_size.y;
         }
 
-        (size.is_finite() && size.min_element() > 0.0 && uv.is_finite() && span.is_finite()).then_some((size, uv, span))
+        (sprite_size.is_finite() && sprite_size.min_element() > 0.0 && uv_origin.is_finite() && uv_size.is_finite())
+            .then_some((sprite_size, uv_origin, uv_size))
     }
 
     #[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
     pub(crate) fn prepare(
         &self,
         batch: &mut ReceiverBatch,
-        clip: Affine2,
-        bounds: Rect,
-        anchor_lamps: &mut Vec<Source>,
-        sky: &Lighting,
-        index: &ShadowIndex,
-        roofs: &RoofIndex,
-        lights: &mut LightIndex,
+        world_to_clip: Affine2,
+        view_bounds: Rect,
+        anchor_only_lights: &mut Vec<Source>,
+        lighting: &Lighting,
+        shadow_index: &ShadowIndex,
+        roof_index: &RoofIndex,
+        light_index: &mut LightIndex,
     ) {
         if !batch.enabled {
             return;
         }
 
-        // Preserve the admitted lights first.
-        let anchor_start = batch.lamps.len();
+        // Keep the boundary between ground lights and lights visible only to anchors.
+        let first_anchor_only_light = batch.lamps.len();
+        batch.lamps.append(anchor_only_lights);
+        light_index.rebuild(&batch.lamps, view_bounds, batch.draw_order.len());
 
-        // Append lights that exclusively serve
-        // anchored receivers.
-        batch.lamps.append(anchor_lamps);
+        // Preserve sprite compositing order and break ties by entity.
+        batch
+            .draw_order
+            .sort_unstable_by(|left, right| left.0.total_cmp(&right.0).then(left.1.cmp(&right.1)));
 
-        // Build the point light index for this camera.
-        lights.rebuild(&batch.lamps, bounds, batch.order.len());
-
-        // Draw lower sprites first.
-        batch.order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
-
-        for i in 0..batch.order.len() {
-            let (id, sprite, anchor, transform, _, receiver, emission, offset, _) = self.sprites.get(batch.order[i].1).unwrap();
+        for draw_index in 0..batch.draw_order.len() {
+            let (sprite_entity, sprite, sprite_anchor, transform, _, receiver, emissive, light_offset, _) =
+                self.sprites.get(batch.draw_order[draw_index].1).unwrap();
 
             // Emission takes precedence over receiver lighting.
-            let mode = if emission.is_some() {
+            let receiver_mode = if emissive.is_some() {
                 ShadowReceiver::Surface
             } else {
                 receiver.copied().unwrap_or_default()
             };
 
-            let Some((size, uv, span)) = self.region(sprite) else {
+            let Some((sprite_size, uv_origin, uv_size)) = self.sprite_region(sprite) else {
                 continue;
             };
 
-            let matrix = transform.to_matrix();
-
-            let Some((centre, mut half_x, mut half_y, mut area)) = geometry(matrix, anchor.0, size, bounds) else {
+            let local_to_world = transform.to_matrix();
+            let Some((world_centre, mut world_half_axis_x, mut world_half_axis_y, mut sample_bounds)) =
+                sprite_geometry(local_to_world, sprite_anchor.0, sprite_size, view_bounds)
+            else {
                 continue;
             };
 
-            let clip_centre = clip.transform_point2(centre);
-
-            let axis_x = clip.transform_vector2(half_x);
-
-            let axis_y = clip.transform_vector2(half_y);
-
-            let mut sample = centre;
+            let clip_centre = world_to_clip.transform_point2(world_centre);
+            let clip_axis_x = world_to_clip.transform_vector2(world_half_axis_x);
+            let clip_axis_y = world_to_clip.transform_vector2(world_half_axis_y);
+            let mut sample_position = world_centre;
 
             // Anchored receivers use a single lighting position.
-            if mode == ShadowReceiver::Anchored {
-                sample = anchor_sample(transform, offset);
-
-                if !sample.is_finite() {
+            if receiver_mode == ShadowReceiver::Anchored {
+                sample_position = anchor_sample(transform, light_offset);
+                if !sample_position.is_finite() {
                     continue;
                 }
 
-                half_x = Vec2::ZERO;
-                half_y = Vec2::ZERO;
-
-                area = Rect::from_corners(sample, sample);
+                world_half_axis_x = Vec2::ZERO;
+                world_half_axis_y = Vec2::ZERO;
+                sample_bounds = Rect::from_corners(sample_position, sample_position);
             }
 
-            let height = match mode {
-                ShadowReceiver::Top { height } | ShadowReceiver::Elevated { height } => height,
-
-                _ => 0.0,
+            let Some(receiver_height) = sample_height(receiver_mode) else {
+                continue;
             };
 
-            if !height.is_finite() || height < 0.0 {
-                continue;
-            }
-
-            let first = batch.rays.len();
-
+            let first_light_row = batch.light_records.len();
             let tint = sprite.color.to_linear();
 
             // A negative strength identifies an ordinary receiver.
-            let strength = emission.copied().map_or_else(
+            let emission_strength = emissive.copied().map_or_else(
                 || {
-                    self.lighting(batch, index, sky, self.owner(id), area, mode, height, lights, anchor_start);
+                    self.prepare_lighting(
+                        batch,
+                        shadow_index,
+                        lighting,
+                        self.owner(sprite_entity),
+                        sample_bounds,
+                        receiver_mode,
+                        receiver_height,
+                        light_index,
+                        first_anchor_only_light,
+                    );
                     -1.0
                 },
                 Emissive::strength,
             );
 
-            let cutoff = match sprite.alpha_mode {
-                SpriteAlphaMode::Blend => -1.0,
-
-                SpriteAlphaMode::Opaque => -2.0,
-
-                SpriteAlphaMode::Mask(threshold) => threshold.clamp(0.0, 1.0),
-            };
-
-            batch.images.push(sprite.image.id());
-
-            batch.quads.push([
+            batch.image_ids.push(sprite.image.id());
+            batch.sprite_instances.push([
                 // Clip-space centre and horizontal axis.
                 clip_centre.x,
                 clip_centre.y,
-                axis_x.x,
-                axis_x.y,
+                clip_axis_x.x,
+                clip_axis_x.y,
                 // Vertical axis and world sample position.
-                axis_y.x,
-                axis_y.y,
-                sample.x,
-                sample.y,
+                clip_axis_y.x,
+                clip_axis_y.y,
+                sample_position.x,
+                sample_position.y,
                 // World-space surface axes.
-                half_x.x,
-                half_x.y,
-                half_y.x,
-                half_y.y,
+                world_half_axis_x.x,
+                world_half_axis_x.y,
+                world_half_axis_y.x,
+                world_half_axis_y.y,
                 // Texture coordinates.
-                uv.x,
-                uv.y,
-                span.x,
-                span.y,
+                uv_origin.x,
+                uv_origin.y,
+                uv_size.x,
+                uv_size.y,
                 // Lighting records, height and tint alpha.
-                first as f32,
-                batch.rays.len() as f32,
-                height,
+                first_light_row as f32,
+                batch.light_records.len() as f32,
+                receiver_height,
                 sprite.color.alpha(),
-                // Zero selects pixel coverage. Anchors store 1 + world-space coverage.
-                cutoff,
-                if mode == ShadowReceiver::Anchored {
-                    1.0 + roofs.coverage_at(sample)
+                // Zero selects per-pixel roof coverage.
+                // Anchors store one plus the coverage at the sample position.
+                alpha_cutoff(sprite.alpha_mode),
+                if receiver_mode == ShadowReceiver::Anchored {
+                    1.0 + roof_index.coverage_at(sample_position)
                 } else {
                     0.0
                 },
@@ -340,7 +329,7 @@ impl Receivers<'_, '_> {
                 tint.red,
                 tint.green,
                 tint.blue,
-                strength,
+                emission_strength,
             ]);
         }
     }
@@ -348,72 +337,94 @@ impl Receivers<'_, '_> {
     /// Select sprites before point-light culling.
     ///
     /// Only visible anchored sprites can require light outside this camera's world bounds.
-    pub(crate) fn collect(&self, batch: &mut ReceiverBatch, bounds: Rect, layers: &RenderLayers) -> Option<Rect> {
+    pub(crate) fn collect(&self, batch: &mut ReceiverBatch, view_bounds: Rect, camera_layers: &RenderLayers) -> Option<Rect> {
         if !batch.enabled {
             return None;
         }
 
-        let mut samples: Option<Rect> = None;
+        let mut anchor_bounds: Option<Rect> = None;
 
-        for (id, sprite, anchor, transform, visible, receiver, emission, offset, mask) in &self.sprites {
-            // --------------------------------------------
-            // Sprite visibility
-            // --------------------------------------------
-
-            if !visible.get()
-                || !layers.intersects(mask.unwrap_or_default())
+        for (sprite_entity, sprite, sprite_anchor, transform, visibility, receiver, emissive, light_offset, sprite_layers) in
+            &self.sprites
+        {
+            if !visibility.get()
+                || !camera_layers.intersects(sprite_layers.unwrap_or_default())
                 || !matches!(sprite.image_mode, SpriteImageMode::Auto)
             {
                 continue;
             }
 
-            batch.order.push((transform.translation().z, id));
+            batch.draw_order.push((transform.translation().z, sprite_entity));
 
-            // --------------------------------------------
-            // Anchored lighting
-            // --------------------------------------------
-
-            if emission.is_some() || receiver != Some(&ShadowReceiver::Anchored) {
+            if emissive.is_some() || receiver != Some(&ShadowReceiver::Anchored) {
                 continue;
             }
 
-            let sample = anchor_sample(transform, offset);
-
-            if !sample.is_finite() || bounds.contains(sample) {
+            let sample_position = anchor_sample(transform, light_offset);
+            if !sample_position.is_finite() || view_bounds.contains(sample_position) {
                 continue;
             }
 
-            // ViewVisibility may have been set by
-            // another camera.
-            let Some((size, _, _)) = self.region(sprite) else {
+            // Another camera may have marked this sprite visible, so check this view as well.
+            let Some((sprite_size, _, _)) = self.sprite_region(sprite) else {
                 continue;
             };
 
-            if geometry(transform.to_matrix(), anchor.0, size, bounds).is_some() {
-                samples = Some(samples.map_or_else(|| Rect::from_corners(sample, sample), |area| area.union_point(sample)));
+            if sprite_geometry(transform.to_matrix(), sprite_anchor.0, sprite_size, view_bounds).is_some() {
+                anchor_bounds = Some(anchor_bounds.map_or_else(
+                    || Rect::from_corners(sample_position, sample_position),
+                    |sample_bounds| sample_bounds.union_point(sample_position),
+                ));
             }
         }
 
-        samples
+        anchor_bounds
+    }
+}
+
+/// Reject invalid heights before storing the receiver in the GPU buffer.
+fn sample_height(receiver: ShadowReceiver) -> Option<f32> {
+    let height = match receiver {
+        ShadowReceiver::Top { height } | ShadowReceiver::Elevated { height } => height,
+        _ => 0.0,
+    };
+
+    (height.is_finite() && height >= 0.0).then_some(height)
+}
+
+/// Encode the sprite alpha mode for the coverage function in receivers.wgsl.
+const fn alpha_cutoff(alpha_mode: SpriteAlphaMode) -> f32 {
+    match alpha_mode {
+        SpriteAlphaMode::Blend => -1.0,
+        SpriteAlphaMode::Opaque => -2.0,
+        SpriteAlphaMode::Mask(threshold) => threshold.clamp(0.0, 1.0),
     }
 }
 
 /// Resolve the lighting sample in world space.
-fn anchor_sample(transform: &GlobalTransform, offset: Option<&LightAnchor>) -> Vec2 {
-    offset.map_or_else(
+fn anchor_sample(transform: &GlobalTransform, light_offset: Option<&LightAnchor>) -> Vec2 {
+    light_offset.map_or_else(
         || transform.translation().xy(),
-        |a| transform.transform_point(a.0.extend(0.0)).xy(),
+        |light_anchor| transform.transform_point(light_anchor.0.extend(0.0)).xy(),
     )
 }
 
 /// A sprite's world centre, axes and bounding box for the current camera.
-fn geometry(matrix: Mat4, anchor: Vec2, size: Vec2, bounds: Rect) -> Option<(Vec2, Vec2, Vec2, Rect)> {
-    let half_x = matrix.x_axis.xy() * size.x * 0.5;
-    let half_y = matrix.y_axis.xy() * size.y * 0.5;
+fn sprite_geometry(
+    local_to_world: Mat4,
+    sprite_anchor: Vec2,
+    sprite_size: Vec2,
+    view_bounds: Rect,
+) -> Option<(Vec2, Vec2, Vec2, Rect)> {
+    let world_half_axis_x = local_to_world.x_axis.xy() * sprite_size.x * 0.5;
+    let world_half_axis_y = local_to_world.y_axis.xy() * sprite_size.y * 0.5;
 
-    let centre = matrix.w_axis.xy() - 2.0 * (half_x * anchor.x + half_y * anchor.y);
-    let area = Rect::from_center_half_size(centre, half_x.abs() + half_y.abs());
+    let world_centre =
+        local_to_world.w_axis.xy() - 2.0 * (world_half_axis_x * sprite_anchor.x + world_half_axis_y * sprite_anchor.y);
+    let sprite_bounds = Rect::from_center_half_size(world_centre, world_half_axis_x.abs() + world_half_axis_y.abs());
 
-    (matrix.is_finite() && area.min.cmple(bounds.max).all() && bounds.min.cmple(area.max).all())
-        .then_some((centre, half_x, half_y, area))
+    (local_to_world.is_finite()
+        && sprite_bounds.min.cmple(view_bounds.max).all()
+        && view_bounds.min.cmple(sprite_bounds.max).all())
+    .then_some((world_centre, world_half_axis_x, world_half_axis_y, sprite_bounds))
 }

@@ -1,4 +1,5 @@
 //! Compare daylight, solar paths and point light multipliers over one cycle.
+
 use std::f32::consts::PI;
 
 use bevy::prelude::*;
@@ -25,7 +26,9 @@ fn main() {
         twilight: 0.10,
         daylight_fade: 0.05,
     };
-    // A reversed path, centred on the west. Keep the lamps on all day.
+
+    // Reverse the solar path and centre it on the west.
+    // Keep the lamps at full intensity throughout the day.
     alien.directional_light = DirectionalLightSettings {
         noon_azimuth: PI,
         azimuth_sweep: -PI,
@@ -48,32 +51,35 @@ fn main() {
     display("Permanent darkness", &darkness);
 }
 
-fn display(name: &str, settings: &LightingSettings) {
+fn display(profile_name: &str, settings: &LightingSettings) {
     assert!(settings.is_valid());
+
     let mut lighting = Lighting {
         max_shadow_length: 8.0,
         ..default()
     };
 
-    println!("\n{name}");
+    println!("\n{profile_name}");
     println!("Time    Outdoor light                   RGB                 Azimuth    Elev.    Lamps");
 
     for step in 0_u16..=20 {
-        let time = f32::from(step) / 20.0;
-        lighting.set_time(time, settings);
+        let day_fraction = f32::from(step) / 20.0;
+        lighting.set_time(day_fraction, settings);
 
         let sun = lighting.directional_light;
-        let color = lighting.outdoor_ambient + sun.radiance;
-        let brightness = color.dot(vec3(0.2126, 0.7152, 0.0722));
-        let columns = (brightness * 24.0).round();
-        let width = (0_u16..32).take_while(|&n| f32::from(n) < columns).count();
-        let bar = "#".repeat(width);
+        let outdoor_color = lighting.outdoor_ambient + sun.radiance;
+        let brightness = outdoor_color.dot(vec3(0.2126, 0.7152, 0.0722));
 
+        let requested_columns = (brightness * 24.0).round();
+        let bar_width = (0_u16..32)
+            .take_while(|&column| f32::from(column) < requested_columns)
+            .count();
+        let brightness_bar = "#".repeat(bar_width);
         println!(
-            "{time:.2}    {bar:<32}({:.2}, {:.2}, {:.2})  {:>6.1}°  {:>6.1}°    {:.2}",
-            color.x,
-            color.y,
-            color.z,
+            "{day_fraction:.2}    {brightness_bar:<32}({:.2}, {:.2}, {:.2})  {:>6.1}°  {:>6.1}°    {:.2}",
+            outdoor_color.x,
+            outdoor_color.y,
+            outdoor_color.z,
             sun.azimuth.to_degrees(),
             sun.elevation.to_degrees(),
             lighting.point_light_scale

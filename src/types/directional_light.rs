@@ -7,7 +7,8 @@ use bevy::prelude::*;
 pub struct DirectionalLight {
     /// Radians, counterclockwise from +X towards the light source.
     pub azimuth: f32,
-    /// Radians above the horizon. Non-positive values disable direct lighting.
+    /// Radians above the horizon.
+    /// Non-positive values disable direct lighting.
     pub elevation: f32,
     /// Linear RGB, including strength.
     pub radiance: Vec3,
@@ -22,10 +23,11 @@ impl DirectionalLight {
     /// Ground displacement of a shadow tip for a blocker of the given height.
     /// A sun at or below the horizon has zero displacement.
     #[must_use]
-    pub fn shadow_offset(self, height: f32, cap: f32) -> Vec2 {
+    pub fn shadow_offset(self, blocker_height: f32, max_shadow_length: f32) -> Vec2 {
         if self.elevation <= 0.0 {
             return Vec2::ZERO;
         }
-        -Vec2::from_angle(self.azimuth) * (height / self.slope()).clamp(0.0, cap.max(0.0))
+
+        -Vec2::from_angle(self.azimuth) * (blocker_height / self.slope()).clamp(0.0, max_shadow_length.max(0.0))
     }
 }

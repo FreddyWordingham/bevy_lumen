@@ -10,7 +10,8 @@ pub enum LumenFixedUpdateSet {
 
     /// Commit staged illumination changes.
     ///
-    /// The consumer supplies map visibility information and calls [`crate::IlluminationGrid::flush`] or [`crate::IlluminationGrid::flush_budgeted`] once.
+    /// Supply the map visibility callbacks in a system in this set.
+    /// Call [`crate::IlluminationGrid::flush`] or [`crate::IlluminationGrid::flush_budgeted`] once per tick.
     ///
     /// Systems querying illumination should run after this set.
     Commit,

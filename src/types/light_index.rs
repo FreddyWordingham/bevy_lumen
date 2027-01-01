@@ -2,89 +2,86 @@ use bevy::prelude::*;
 
 use crate::types::Source;
 
-const SIDE: usize = 16;
-const CELLS: usize = SIDE * SIDE;
-const WORD: usize = u64::BITS as usize;
+const GRID_SIDE: usize = 16;
+const CELL_COUNT: usize = GRID_SIDE * GRID_SIDE;
+const LIGHTS_PER_MASK: usize = u64::BITS as usize;
 const MIN_RECEIVERS: usize = 32;
 const MAX_QUERY_CELLS: usize = 16;
 
-/// Temporary broad phase over one camera's admitted
-/// point lights.
+/// Find candidate lights for each receiver in the current camera view.
 ///
-/// Each bit refers to the original position in
-/// `ReceiverBatch::lamps`.
+/// Each bit refers to the original position in `ReceiverBatch::lamps`.
 #[derive(Default)]
 pub(crate) struct LightIndex {
     /// Lower-left corner of the visible world bounds.
-    origin: Vec2,
+    view_origin: Vec2,
     /// Conversion from world coordinates to grid coordinates.
-    scale: Vec2,
+    world_to_cell: Vec2,
     /// Number of admitted lamps.
-    count: usize,
+    light_count: usize,
     /// Highest admitted lamp.
-    highest: f32,
+    max_light_height: f32,
     /// One grid of 64-bit masks for each group of 64 lights.
-    masks: Vec<[u64; CELLS]>,
+    cell_masks: Vec<[u64; CELL_COUNT]>,
     /// Highest lamp affecting each grid cell.
-    tops: Vec<f32>,
+    cell_max_heights: Vec<f32>,
 }
 
 impl LightIndex {
     /// Convert a world position into a grid cell.
-    fn cell(&self, p: Vec2) -> (usize, usize) {
+    fn cell(&self, world_position: Vec2) -> (usize, usize) {
         // Saturation and clamping map positions outside the visible bounds to the nearest edge cell.
-        let q = ((p - self.origin) * self.scale).as_uvec2();
-        ((q.x as usize).min(SIDE - 1), (q.y as usize).min(SIDE - 1))
+        let cell_position = ((world_position - self.view_origin) * self.world_to_cell).as_uvec2();
+        (
+            (cell_position.x as usize).min(GRID_SIDE - 1),
+            (cell_position.y as usize).min(GRID_SIDE - 1),
+        )
     }
 
     /// Rebuild the index from the current camera's admitted lamps.
     ///
     /// Reuse allocated storage across frames and cameras.
     #[allow(clippy::cast_precision_loss)]
-    pub(crate) fn rebuild(&mut self, lamps: &[Source], view: Rect, receivers: usize) {
-        self.count = lamps.len();
+    pub(crate) fn rebuild(&mut self, lamps: &[Source], view_bounds: Rect, receiver_count: usize) {
+        self.light_count = lamps.len();
+        self.max_light_height = lamps
+            .iter()
+            .map(|lamp| lamp.position_or_direction.z)
+            .fold(f32::NEG_INFINITY, f32::max);
 
-        self.highest = lamps.iter().map(|s| s.xyz.z).fold(f32::NEG_INFINITY, f32::max);
+        self.cell_masks.clear();
+        self.cell_max_heights.clear();
 
-        self.masks.clear();
-        self.tops.clear();
-
-        // Small scenes can use the original linear scan.
-        if self.count < WORD || receivers < MIN_RECEIVERS {
+        // A linear scan costs less than building the index for small scenes.
+        if self.light_count < LIGHTS_PER_MASK || receiver_count < MIN_RECEIVERS {
             return;
         }
 
-        self.origin = view.min;
+        self.view_origin = view_bounds.min;
+        self.world_to_cell = Vec2::splat(GRID_SIDE as f32) / view_bounds.size();
 
-        self.scale = Vec2::splat(SIDE as f32) / view.size();
-
-        if !self.origin.is_finite() || !self.scale.is_finite() || self.scale.min_element() <= 0.0 {
+        if !self.view_origin.is_finite() || !self.world_to_cell.is_finite() || self.world_to_cell.min_element() <= 0.0 {
             return;
         }
 
-        // One 16 × 16 plane of masks per group of 64 lights.
-        self.masks.resize(self.count.div_ceil(WORD), [0; CELLS]);
+        // Each group of 64 lights shares a 16 × 16 grid of masks.
+        self.cell_masks
+            .resize(self.light_count.div_ceil(LIGHTS_PER_MASK), [0; CELL_COUNT]);
+        self.cell_max_heights.resize(CELL_COUNT, f32::NEG_INFINITY);
 
-        self.tops.resize(CELLS, f32::NEG_INFINITY);
+        for (light_index, light) in lamps.iter().enumerate() {
+            let light_centre = light.position_or_direction.xy();
+            let (min_column, min_row) = self.cell(light_centre - light.radius);
+            let (max_column, max_row) = self.cell(light_centre + light.radius);
 
-        for (i, light) in lamps.iter().enumerate() {
-            let p = light.xyz.xy();
+            let light_bit = 1_u64 << (light_index % LIGHTS_PER_MASK);
+            let group_masks = &mut self.cell_masks[light_index / LIGHTS_PER_MASK];
 
-            let (x0, y0) = self.cell(p - light.radius);
-
-            let (x1, y1) = self.cell(p + light.radius);
-
-            let bit = 1_u64 << (i % WORD);
-
-            let cells = &mut self.masks[i / WORD];
-
-            for y in y0..=y1 {
-                for x in x0..=x1 {
-                    let cell = y * SIDE + x;
-
-                    cells[cell] |= bit;
-
-                    self.tops[cell] = self.tops[cell].max(light.xyz.z);
+            for row in min_row..=max_row {
+                for column in min_column..=max_column {
+                    let cell_index = row * GRID_SIDE + column;
+                    group_masks[cell_index] |= light_bit;
+                    self.cell_max_heights[cell_index] = self.cell_max_heights[cell_index].max(light.position_or_direction.z);
                 }
             }
         }
@@ -93,56 +90,56 @@ impl LightIndex {
     /// Yield candidate indices in the original lamp order, each at most once.
     ///
     /// The caller still tests the exact radius and individual light height.
-    pub(crate) fn visit(&self, area: Rect, min_z: f32, mut visit: impl FnMut(usize)) {
-        // Global height rejection.
-        if self.count == 0 || self.highest < min_z {
+    pub(crate) fn visit(&self, receiver_bounds: Rect, min_light_height: f32, mut visit: impl FnMut(usize)) {
+        // Skip receivers above every light in the view.
+        if self.light_count == 0 || self.max_light_height < min_light_height {
             return;
         }
 
-        // Small scene or invalid view bounds.
-        if self.masks.is_empty() {
-            (0..self.count).for_each(visit);
-
+        // Small scenes and invalid view bounds bypass the index.
+        if self.cell_masks.is_empty() {
+            (0..self.light_count).for_each(visit);
             return;
         }
 
-        let (x0, y0) = self.cell(area.min);
-        let (x1, y1) = self.cell(area.max);
+        let (min_column, min_row) = self.cell(receiver_bounds.min);
+        let (max_column, max_row) = self.cell(receiver_bounds.max);
 
         // Very large receivers can be cheaper to resolve using a linear scan.
-        if (x1 - x0 + 1) * (y1 - y0 + 1) > MAX_QUERY_CELLS {
-            (0..self.count).for_each(visit);
-
+        if (max_column - min_column + 1) * (max_row - min_row + 1) > MAX_QUERY_CELLS {
+            (0..self.light_count).for_each(visit);
             return;
         }
 
-        let first = y0 * SIDE + x0;
-        let single = x0 == x1 && y0 == y1;
+        let first_cell = min_row * GRID_SIDE + min_column;
+        let single_cell = min_column == max_column && min_row == max_row;
 
-        // Local height rejection.
-        if min_z > f32::NEG_INFINITY && (y0..=y1).all(|y| (x0..=x1).all(|x| self.tops[y * SIDE + x] < min_z)) {
+        // Reject a top face when all lights in the overlapping cells are below it.
+        if min_light_height > f32::NEG_INFINITY
+            && (min_row..=max_row).all(|row| {
+                (min_column..=max_column).all(|column| self.cell_max_heights[row * GRID_SIDE + column] < min_light_height)
+            })
+        {
             return;
         }
 
-        for (word, cells) in self.masks.iter().enumerate() {
-            let mut bits = if single {
-                cells[first]
+        for (group_index, group_masks) in self.cell_masks.iter().enumerate() {
+            let mut candidate_mask = if single_cell {
+                group_masks[first_cell]
             } else {
-                let mut union = 0;
-
-                for y in y0..=y1 {
-                    for x in x0..=x1 {
-                        union |= cells[y * SIDE + x];
+                let mut combined_mask = 0;
+                for row in min_row..=max_row {
+                    for column in min_column..=max_column {
+                        combined_mask |= group_masks[row * GRID_SIDE + column];
                     }
                 }
-
-                union
+                combined_mask
             };
 
             // Drain the least significant set bit first, preserving the original addition order.
-            while bits != 0 {
-                visit(word * WORD + bits.trailing_zeros() as usize);
-                bits &= bits - 1;
+            while candidate_mask != 0 {
+                visit(group_index * LIGHTS_PER_MASK + candidate_mask.trailing_zeros() as usize);
+                candidate_mask &= candidate_mask - 1;
             }
         }
     }

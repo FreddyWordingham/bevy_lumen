@@ -1,5 +1,4 @@
-/// How to handle a ground light that needs a tile
-/// when the atlas is full.
+/// How to handle a ground light that needs a tile when the atlas is full.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ShadowAtlasOverflow {
     /// Omit this light from both ground and sprite lighting.

@@ -7,19 +7,19 @@ type AtlasReport = ([usize; 6], usize, usize, usize, usize);
 #[derive(Default)]
 pub(crate) struct AtlasState {
     /// Previous requested resolutions for hysteresis.
-    pub(crate) previous: EntityHashMap<u16>,
+    pub(crate) requested_sizes: EntityHashMap<u16>,
     /// Persistent shadow geometry and tile ownership.
-    pub(crate) lights: EntityHashMap<CachedShadow>,
+    pub(crate) shadow_cache: EntityHashMap<CachedShadow>,
     /// One reusable blocker test per overflow position in priority order.
-    pub(crate) probes: Vec<OverflowProbe>,
+    pub(crate) overflow_probes: Vec<OverflowProbe>,
     /// Number of shadow projections generated this frame.
-    pub(crate) projected: usize,
+    pub(crate) projection_count: usize,
     /// Number of atlas tiles requiring a redraw.
-    pub(crate) redrawn: usize,
+    pub(crate) redraw_count: usize,
     /// Number of mask vertices before the optional clearing quads.
-    pub(crate) split: usize,
-    /// Extraction prepared new contents that draw has yet to encode.
-    pub(crate) pending: bool,
+    pub(crate) shadow_vertex_count: usize,
+    /// The draw pass still needs to encode the prepared tiles.
+    pub(crate) redraw_pending: bool,
     /// Previous diagnostic report.
-    pub(crate) last: Option<AtlasReport>,
+    pub(crate) last_report: Option<AtlasReport>,
 }

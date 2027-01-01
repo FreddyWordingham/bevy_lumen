@@ -1,166 +1,143 @@
-// ------------------------------------------------------------
-// Shared shadow mask rendering
-// ------------------------------------------------------------
-
+// The directional and point shadow passes share the same opacity mask format.
 struct MaskVertex {
     @builtin(position) position: vec4f,
     @location(0) opacity: f32,
 }
 
 @vertex
-fn mask_vertex(@location(0) v: vec3f) -> MaskVertex {
-    return MaskVertex(vec4f(v.xy, 0, 1), v.z);
+fn mask_vertex(@location(0) position_and_opacity: vec3f) -> MaskVertex {
+    return MaskVertex(vec4f(position_and_opacity.xy, 0, 1), position_and_opacity.z);
 }
 
 @fragment
-fn mask_fragment(v: MaskVertex) -> @location(0) f32 {
-    return v.opacity;
+fn mask_fragment(vertex: MaskVertex) -> @location(0) f32 {
+    return vertex.opacity;
 }
 
-// ------------------------------------------------------------
-// Point lights
-// ------------------------------------------------------------
-
 @group(0) @binding(4)
-var atlas: texture_2d<f32>;
+var shadow_atlas: texture_2d<f32>;
 
 @group(0) @binding(5)
 var linear_sampler: sampler;
 
 struct PointVertex {
     @builtin(position) position: vec4f,
-
-    @location(0) local: vec2f,
-
-    @location(1) rgb: vec3f,
-
-    @interpolate(flat)
-    @location(2) tile: vec3f,
+    @location(0) light_local_position: vec2f,
+    @location(1) radiance: vec3f,
+    @interpolate(flat) @location(2) atlas_tile: vec3f,
 }
 
 @vertex
 fn point_vertex(
-    @builtin(vertex_index) i: u32,
-    @location(0) center: vec2f,
-    @location(1) axis_x: vec2f,
-    @location(2) axis_y: vec2f,
-    @location(3) rgb: vec3f,
-    @location(4) tile: vec3f,
+    @builtin(vertex_index) vertex_index: u32,
+    @location(0) clip_centre: vec2f,
+    @location(1) clip_axis_x: vec2f,
+    @location(2) clip_axis_y: vec2f,
+    @location(3) radiance: vec3f,
+    @location(4) atlas_tile: vec3f,
 ) -> PointVertex {
     let corners = array(
-            vec2f(-1, -1),
-            vec2f(1, -1),
-            vec2f(1, 1),
-            vec2f(-1, -1),
-            vec2f(1, 1),
-            vec2f(-1, 1),
-        );
+        vec2f(-1, -1),
+        vec2f(1, -1),
+        vec2f(1, 1),
+        vec2f(-1, -1),
+        vec2f(1, 1),
+        vec2f(-1, 1),
+    );
 
-    let uv = corners[i];
-
-    let pos = center + axis_x * uv.x + axis_y * uv.y;
-
-    return PointVertex(vec4f(pos, 0, 1), uv, rgb, tile);
+    let corner = corners[vertex_index];
+    let clip_position = clip_centre + clip_axis_x * corner.x + clip_axis_y * corner.y;
+    return PointVertex(vec4f(clip_position, 0, 1), corner, radiance, atlas_tile);
 }
 
 @fragment
-fn point_fragment(v: PointVertex) -> @location(0) vec4f {
-    let q = dot(v.local, v.local);
-
-    // Outside the light's circular area.
-    if q >= 1.0 {
+fn point_fragment(vertex: PointVertex) -> @location(0) vec4f {
+    // The light occupies a unit disk inside the quad.
+    let distance_squared = dot(vertex.light_local_position, vertex.light_local_position);
+    if distance_squared >= 1.0 {
         discard;
     }
 
-    var visibility = 1.0;
-
-    let side = v.tile.z;
-
     // A zero-width tile means the light has no shadow mask.
-    if side > 0.0 {
-        // Match the CPU's light-local to texture mapping.
-        let uv = v.local * vec2f(0.5, -0.5) + vec2f(0.5);
-
-        // Prevent linear filtering across tile boundaries.
-        let pixel = clamp(uv * side, vec2f(0.5), vec2f(side - 0.5));
-
-        let coord = (v.tile.xy + pixel) / vec2f(textureDimensions(atlas));
-
-        let opacity = textureSampleLevel(atlas, linear_sampler, coord, 0.0).r;
-
+    var visibility = 1.0;
+    let tile_size = vertex.atlas_tile.z;
+    if tile_size > 0.0 {
+        // Match the CPU mapping and keep linear filtering inside this tile.
+        let tile_uv = vertex.light_local_position * vec2f(0.5, -0.5) + vec2f(0.5);
+        let tile_pixel = clamp(tile_uv * tile_size, vec2f(0.5), vec2f(tile_size - 0.5));
+        let atlas_uv = (vertex.atlas_tile.xy + tile_pixel) / vec2f(textureDimensions(shadow_atlas));
+        let opacity = textureSampleLevel(shadow_atlas, linear_sampler, atlas_uv, 0.0).r;
         visibility = 1.0 - opacity;
     }
 
-    let weight = (1.0 - q) * (1.0 - q) / (1.0 + 3.2 * q);
-
-    return vec4f(v.rgb * weight * visibility, 0.0);
+    let attenuation = (1.0 - distance_squared) * (1.0 - distance_squared) / (1.0 + 3.2 * distance_squared);
+    return vec4f(vertex.radiance * attenuation * visibility, 0.0);
 }
 
-// ------------------------------------------------------------
-// Lighting composition
-// ------------------------------------------------------------
-
 struct Sun {
-    ambient: vec4f,
+    outdoor_ambient: vec4f,
     direct: vec4f,
-    indoor: vec4f,
+    indoor_ambient: vec4f,
 }
 
 @group(0) @binding(0)
 var scene: texture_2d<f32>;
 
 @group(0) @binding(1)
-var mask: texture_2d<f32>;
+var sun_mask: texture_2d<f32>;
 
 @group(0) @binding(2)
 var<uniform> sun: Sun;
 
 @group(0) @binding(3)
-var points: texture_2d<f32>;
+var point_map: texture_2d<f32>;
 
 @vertex
-fn fullscreen(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+fn fullscreen(@builtin(vertex_index) vertex_index: u32) -> @builtin(position) vec4f {
     let corners = array(vec2f(-1, -1), vec2f(3, -1), vec2f(-1, 3));
-
-    return vec4f(corners[i], 0, 1);
+    return vec4f(corners[vertex_index], 0, 1);
 }
 
-// Roof triangles reuse mask_vertex, but write only to the alpha of the point map.
+// Roof triangles reuse mask_vertex and write coverage to the alpha channel of the point map.
 @fragment
-fn roof_fragment(v: MaskVertex) -> @location(0) vec4f {
-    return vec4f(0.0, 0.0, 0.0, v.opacity);
+fn roof_fragment(vertex: MaskVertex) -> @location(0) vec4f {
+    return vec4f(0.0, 0.0, 0.0, vertex.opacity);
 }
 
-fn ambient_light(roof: f32) -> vec3f {
-    return mix(sun.ambient.rgb, sun.indoor.rgb, roof);
+fn ambient_light(roof_coverage: f32) -> vec3f {
+    return mix(sun.outdoor_ambient.rgb, sun.indoor_ambient.rgb, roof_coverage);
 }
 
-fn ground_light(pixel: vec2i, local: vec4f) -> vec3f {
-    let blocked = textureLoad(mask, pixel, 0).r;
-    let sun_visibility = (1.0 - local.a) * (1.0 - blocked);
-    return ambient_light(local.a) + sun_visibility * sun.direct.rgb + local.rgb;
+fn ground_light(pixel: vec2i, point_sample: vec4f) -> vec3f {
+    let shadow_opacity = textureLoad(sun_mask, pixel, 0).r;
+    let sun_visibility = (1.0 - point_sample.a) * (1.0 - shadow_opacity);
+    return ambient_light(point_sample.a) + sun_visibility * sun.direct.rgb + point_sample.rgb;
 }
 
 @fragment
-fn composite(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-    let pixel = vec2i(pos.xy);
-    if sun.ambient.w > 0.5 {
-        return vec4f(vec3f(textureLoad(mask, pixel, 0).r), 1.0);
+fn composite(@builtin(position) screen_position: vec4f) -> @location(0) vec4f {
+    let pixel = vec2i(screen_position.xy);
+
+    // The fourth outdoor ambient component carries the camera's mask preview flag.
+    if sun.outdoor_ambient.w > 0.5 {
+        return vec4f(vec3f(textureLoad(sun_mask, pixel, 0).r), 1.0);
     }
-    let base = textureLoad(scene, pixel, 0);
-    let local = textureLoad(points, pixel, 0);
-    return vec4f(base.rgb * ground_light(pixel, local), base.a);
+
+    let scene_colour = textureLoad(scene, pixel, 0);
+    let point_sample = textureLoad(point_map, pixel, 0);
+    return vec4f(scene_colour.rgb * ground_light(pixel, point_sample), scene_colour.a);
 }
 
 @group(0) @binding(10)
-var correction: texture_2d<f32>;
+var sprite_corrections: texture_2d<f32>;
 
 @fragment
-fn corrected(@builtin(position) pos: vec4f) -> @location(0) vec4f {
-    let pixel = vec2i(pos.xy);
-    let base = textureLoad(scene, pixel, 0);
-    let local = textureLoad(points, pixel, 0);
-    let delta = textureLoad(correction, pixel, 0).rgb;
-    let colour = base.rgb * ground_light(pixel, local) + delta;
-    return vec4f(max(colour, vec3f(0.0)), base.a);
+fn corrected(@builtin(position) screen_position: vec4f) -> @location(0) vec4f {
+    let pixel = vec2i(screen_position.xy);
+    let scene_colour = textureLoad(scene, pixel, 0);
+    let point_sample = textureLoad(point_map, pixel, 0);
+    let correction = textureLoad(sprite_corrections, pixel, 0).rgb;
+
+    let lit_colour = scene_colour.rgb * ground_light(pixel, point_sample) + correction;
+    return vec4f(max(lit_colour, vec3f(0.0)), scene_colour.a);
 }

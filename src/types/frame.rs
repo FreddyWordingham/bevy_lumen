@@ -5,7 +5,7 @@ use bevy::{
 
 use crate::{
     constants::TEXELS_PER_ATLAS_AXIS,
-    resources::CameraLightingStats,
+    resources::{CameraLightingStats, Lighting},
     types::{AtlasState, ReceiverBatch},
 };
 
@@ -13,42 +13,33 @@ use crate::{
 pub(crate) struct Frame {
     /// Statistics accumulated for this frame.
     pub(crate) stats: CameraLightingStats,
-
     /// Whether the lighting pass completed encoding.
     pub(crate) encoded: bool,
-
     /// Owner-aware receiving surfaces for this camera.
     pub(crate) receivers: ReceiverBatch,
 
     /// Clip-space XY and coverage for each roof triangle vertex.
-    pub(crate) roofs: RawBufferVec<[f32; 3]>,
-
+    pub(crate) roof_vertices: RawBufferVec<[f32; 3]>,
     /// Directional shadow triangles.
-    pub(crate) vertices: RawBufferVec<[f32; 3]>,
-
+    pub(crate) sun_shadow_vertices: RawBufferVec<[f32; 3]>,
     /// Point shadow triangles in atlas clip space.
     pub(crate) atlas_vertices: RawBufferVec<[f32; 3]>,
-
     /// Ambient and directional lighting parameters.
-    pub(crate) params: RawBufferVec<[f32; 4]>,
-
+    pub(crate) lighting_uniforms: RawBufferVec<[f32; 4]>,
     /// Centre, two radius vectors, RGB, tile origin and tile width.
-    pub(crate) points: RawBufferVec<[f32; 12]>,
+    pub(crate) light_instances: RawBufferVec<[f32; 12]>,
 
     /// Optional signed colour correction for the current target size.
-    pub(crate) correction: Option<TextureView>,
-
+    pub(crate) sprite_corrections: Option<TextureView>,
     /// Camera dimensions, sunlight mask and point light map.
-    pub(crate) targets: Option<(UVec2, TextureView, TextureView)>,
+    pub(crate) screen_textures: Option<(UVec2, TextureView, TextureView)>,
 
     /// Previous requested resolutions and allocation statistics.
     pub(crate) atlas_state: AtlasState,
-
     /// Effective side of the per-camera point shadow texture.
     pub(crate) atlas_size: u16,
-
     /// Allocated only when a light needs a tile.
-    pub(crate) atlas: Option<TextureView>,
+    pub(crate) atlas_texture: Option<TextureView>,
 }
 
 impl Default for Frame {
@@ -57,43 +48,54 @@ impl Default for Frame {
             stats: default(),
             encoded: false,
             receivers: ReceiverBatch::default(),
-            roofs: RawBufferVec::new(BufferUsages::VERTEX),
-            vertices: RawBufferVec::new(BufferUsages::VERTEX),
+            roof_vertices: RawBufferVec::new(BufferUsages::VERTEX),
+            sun_shadow_vertices: RawBufferVec::new(BufferUsages::VERTEX),
             atlas_vertices: RawBufferVec::new(BufferUsages::VERTEX),
-            params: RawBufferVec::new(BufferUsages::UNIFORM),
-            points: RawBufferVec::new(BufferUsages::VERTEX),
-            correction: None,
-            targets: None,
+            lighting_uniforms: RawBufferVec::new(BufferUsages::UNIFORM),
+            light_instances: RawBufferVec::new(BufferUsages::VERTEX),
+            sprite_corrections: None,
+            screen_textures: None,
             atlas_state: AtlasState::default(),
             atlas_size: TEXELS_PER_ATLAS_AXIS,
-            atlas: None,
+            atlas_texture: None,
         }
     }
 }
 
 impl Frame {
-    /// Reset per-view work before extraction. Keep reusable geometry on resize.
-    pub(crate) fn begin(&mut self, size: u16, receivers: bool) {
+    /// Reset per-view work before extraction.
+    /// Keep reusable geometry on resize.
+    pub(crate) fn begin(&mut self, lighting: &Lighting, atlas_size: u16, show_mask: bool, has_receiver_sprites: bool) {
         self.stats = default();
         self.encoded = false;
-        self.roofs.clear();
-        self.vertices.clear();
+        self.roof_vertices.clear();
+        self.sun_shadow_vertices.clear();
         self.atlas_vertices.clear();
-        self.params.clear();
-        self.points.clear();
-        self.receivers.reset(receivers);
+        self.lighting_uniforms.clear();
+        self.light_instances.clear();
+        self.receivers.reset(!show_mask && has_receiver_sprites);
+
+        // Match the three rows of the Sun uniform in lighting.wgsl.
+        let sun = &lighting.directional_light;
+        let direct_radiance = if sun.elevation > 0.0 { sun.radiance } else { Vec3::ZERO };
+        let ambient_and_mask_flag = lighting.outdoor_ambient.extend(f32::from(show_mask));
+        self.lighting_uniforms.push(ambient_and_mask_flag.to_array());
+        self.lighting_uniforms.push(direct_radiance.extend(0.0).to_array());
+        self.lighting_uniforms.push(lighting.indoor_ambient.extend(0.0).to_array());
 
         // Old coordinates and texture contents belong to a different atlas.
-        if self.atlas_size == size {
+        if self.atlas_size == atlas_size {
             return;
         }
-        self.atlas_size = size;
-        self.atlas = None;
-        let state = &mut self.atlas_state;
-        state.previous.clear();
-        state.last = None;
-        for cache in state.lights.values_mut() {
-            cache.slot = None;
+
+        self.atlas_size = atlas_size;
+        self.atlas_texture = None;
+
+        let atlas_state = &mut self.atlas_state;
+        atlas_state.requested_sizes.clear();
+        atlas_state.last_report = None;
+        for cached_shadow in atlas_state.shadow_cache.values_mut() {
+            cached_shadow.slot = None;
         }
     }
 }

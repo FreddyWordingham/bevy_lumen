@@ -5,54 +5,49 @@ var artwork: texture_2d<f32>;
 var artwork_sampler: sampler;
 
 @group(0) @binding(8)
-var<storage, read> rays: array<vec4f>;
+var<storage, read> light_records: array<vec4f>;
 
 @group(0) @binding(9)
-var<storage, read> planes: array<vec4f>;
+var<storage, read> caster_planes: array<vec4f>;
 
-// Clip a segment P + tD, 0 <= t <= 1,
-// to a convex upright prism.
-fn hits(p: vec3f, d: vec3f, block: vec4f) -> bool {
-    var lo = 0.0;
-    var hi = 1.0;
+// Clip the segment from the receiver to the light against an upright convex prism.
+fn hits(ray_origin: vec3f, ray_delta: vec3f, caster: vec4f) -> bool {
+    var entry_fraction = 0.0;
+    var exit_fraction = 1.0;
 
-    // Clip against the lower and upper heights.
-    if d.z == 0.0 {
-        if p.z < block.x || p.z > block.y {
+    // The first two components give the caster's absolute base and top heights.
+    if ray_delta.z == 0.0 {
+        if ray_origin.z < caster.x || ray_origin.z > caster.y {
             return false;
         }
     } else {
-        let z = (block.xy - p.z) / d.z;
+        let height_fractions = (caster.xy - ray_origin.z) / ray_delta.z;
+        entry_fraction = max(entry_fraction, min(height_fractions.x, height_fractions.y));
+        exit_fraction = min(exit_fraction, max(height_fractions.x, height_fractions.y));
 
-        lo = max(lo, min(z.x, z.y));
-        hi = min(hi, max(z.x, z.y));
-
-        if hi <= lo {
+        if exit_fraction <= entry_fraction {
             return false;
         }
     }
 
-    // Clip against the convex footprint.
-    let first = u32(block.w);
+    // Each footprint starts with its edge count, followed by an inward normal and a point per edge.
+    let outline_start = u32(caster.w);
+    let outline_end = outline_start + 1u + u32(caster_planes[outline_start].x);
 
-    let end = first + 1u + u32(planes[first].x);
+    for (var edge_index = outline_start + 1u; edge_index < outline_end; edge_index++) {
+        let edge = caster_planes[edge_index];
+        let origin_distance = dot(edge.xy, ray_origin.xy - edge.zw);
+        let normal_component = dot(edge.xy, ray_delta.xy);
 
-    for(var i = first + 1u; i < end; i++) {
-        let edge = planes[i];
-
-        let a = dot(edge.xy, p.xy - edge.zw);
-
-        let b = dot(edge.xy, d.xy);
-
-        if b > 0.0 {
-            lo = max(lo, -a / b);
-        } else if b < 0.0 {
-            hi = min(hi, -a / b);
-        } else if a < 0.0 {
+        if normal_component > 0.0 {
+            entry_fraction = max(entry_fraction, -origin_distance / normal_component);
+        } else if normal_component < 0.0 {
+            exit_fraction = min(exit_fraction, -origin_distance / normal_component);
+        } else if origin_distance < 0.0 {
             return false;
         }
 
-        if hi <= lo {
+        if exit_fraction <= entry_fraction {
             return false;
         }
     }
@@ -60,173 +55,148 @@ fn hits(p: vec3f, d: vec3f, block: vec4f) -> bool {
     return true;
 }
 
-fn irradiance(p: vec3f, limits: vec2u, roof: f32) -> vec3f {
-    var result = vec3f(0.0);
+fn irradiance(sample_position: vec3f, record_range: vec2u, roof_coverage: f32) -> vec3f {
+    var direct_light = vec3f(0.0);
+    var light_index = record_range.x;
 
-    var i = limits.x;
-
-    while i < limits.y {
-        let source = rays[i];
-        let energy = rays[i + 1u];
-
-        let end = u32(energy.w);
-
-        var d = source.xyz;
-
-        var weight = 1.0;
+    // Each light occupies two rows followed by the casters that can block it.
+    while light_index < record_range.y {
+        let position_and_radius = light_records[light_index];
+        let radiance_and_end = light_records[light_index + 1u];
+        let next_light = u32(radiance_and_end.w);
+        var ray_delta = position_and_radius.xyz;
+        var attenuation = 1.0;
 
         // A positive radius identifies a point light.
-        if source.w > 0.0 {
-            d -= p;
-
-            let q = dot(d.xy, d.xy) / (source.w * source.w);
-
-            if q >= 1.0 {
-                i = end;
+        if position_and_radius.w > 0.0 {
+            ray_delta -= sample_position;
+            let distance_squared = dot(ray_delta.xy, ray_delta.xy) / (position_and_radius.w * position_and_radius.w);
+            if distance_squared >= 1.0 {
+                light_index = next_light;
                 continue;
             }
 
-            // Match Stage 6A's attenuation curve.
-            weight = (1.0 - q) * (1.0 - q) / (1.0 + 3.2 * q);
+            // Match the ground lighting curve in point_fragment.
+            attenuation = (1.0 - distance_squared) * (1.0 - distance_squared) / (1.0 + 3.2 * distance_squared);
         } else {
-            // Only the sun has a zero radius.
-            if roof >= 1.0 {
-                i = end;
+            // Only the sun is attenuated by roof coverage.
+            if roof_coverage >= 1.0 {
+                light_index = next_light;
                 continue;
             }
-            weight = 1.0 - roof;
+            attenuation = 1.0 - roof_coverage;
         }
 
-        var opacity = 0.0;
+        var shadow_opacity = 0.0;
+        for (var caster_index = light_index + 2u; caster_index < next_light; caster_index++) {
+            let caster = light_records[caster_index];
+            if caster.z > shadow_opacity && hits(sample_position, ray_delta, caster) {
+                shadow_opacity = caster.z;
 
-        for(var j = i + 2u; j < end; j++) {
-            let block = rays[j];
-
-            if block.z > opacity && hits(p, d, block) {
-                opacity = block.z;
-
-                // Nothing behind a fully opaque
-                // blocker can increase its opacity.
-                if opacity >= 1.0 {
+                // Overlapping shadows use the greatest opacity.
+                if shadow_opacity >= 1.0 {
                     break;
                 }
             }
         }
 
-        result += energy.xyz * (weight * (1.0 - opacity));
-
-        i = end;
+        direct_light += radiance_and_end.xyz * (attenuation * (1.0 - shadow_opacity));
+        light_index = next_light;
     }
 
-    return ambient_light(roof) + result;
+    return ambient_light(roof_coverage) + direct_light;
 }
 
 struct ReceiverVertex {
     @builtin(position) position: vec4f,
-
     @location(0) uv: vec2f,
-
-    @location(1) world: vec3f,
-
-    @interpolate(flat)
-    @location(2) limits: vec2u,
-
-    @interpolate(flat)
-    @location(3) options: vec3f,
-
-    @interpolate(flat)
-    @location(4) fixed_light: vec3f,
-
-    @interpolate(flat)
-    @location(5) material: vec4f,
+    @location(1) world_position: vec3f,
+    @interpolate(flat) @location(2) record_range: vec2u,
+    @interpolate(flat) @location(3) coverage_settings: vec3f,
+    @interpolate(flat) @location(4) anchor_light: vec3f,
+    @interpolate(flat) @location(5) tint_and_emission: vec4f,
 }
 
 @vertex
 fn receiver_vertex(
-    @builtin(vertex_index) i: u32,
-    @location(0) clip: vec4f,
-    @location(1) basis: vec4f,
-    @location(2) axes: vec4f,
-    @location(3) rect: vec4f,
-    @location(4) data: vec4f,
-    @location(5) flags: vec2f,
-    @location(6) material: vec4f,
+    @builtin(vertex_index) vertex_index: u32,
+    @location(0) centre_and_axis_x: vec4f,
+    @location(1) axis_y_and_sample: vec4f,
+    @location(2) world_axes: vec4f,
+    @location(3) uv_rect: vec4f,
+    @location(4) lighting_data: vec4f,
+    @location(5) cutoff_and_roof: vec2f,
+    @location(6) tint_and_emission: vec4f,
 ) -> ReceiverVertex {
-    let q = array(
-            vec2f(-1, -1),
-            vec2f(1, -1),
-            vec2f(1, 1),
-            vec2f(-1, -1),
-            vec2f(1, 1),
-            vec2f(-1, 1),
-        )[i];
+    let corner = array(
+        vec2f(-1, -1),
+        vec2f(1, -1),
+        vec2f(1, 1),
+        vec2f(-1, -1),
+        vec2f(1, 1),
+        vec2f(-1, 1),
+    )[vertex_index];
 
-    let xy = clip.xy + q.x * clip.zw + q.y * basis.xy;
+    let clip_position = centre_and_axis_x.xy + corner.x * centre_and_axis_x.zw + corner.y * axis_y_and_sample.xy;
+    let uv = uv_rect.xy + (corner * vec2f(0.5, -0.5) + 0.5) * uv_rect.zw;
+    let world_position = vec3f(axis_y_and_sample.zw + corner.x * world_axes.xy + corner.y * world_axes.zw, lighting_data.z);
+    let record_range = vec2u(lighting_data.xy);
 
-    let uv = rect.xy + (q * vec2f(0.5, -0.5) + 0.5) * rect.zw;
-
-    let p = vec3f(basis.zw + q.x * axes.xy + q.y * axes.zw, data.z);
-
-    let limits = vec2u(data.xy);
-
-    var fixed_light = vec3f(0.0);
-
-    if flags.y > 0.0 {
-        fixed_light = irradiance(p, limits, flags.y - 1.0);
+    // Anchors store one plus the roof coverage so zero can select per-pixel lighting.
+    var anchor_light = vec3f(0.0);
+    if cutoff_and_roof.y > 0.0 {
+        anchor_light = irradiance(world_position, record_range, cutoff_and_roof.y - 1.0);
     }
 
     return ReceiverVertex(
-            vec4f(xy, 0, 1),
-            uv,
-            p,
-            limits,
-            vec3f(data.w, flags),
-            fixed_light,
-            material,
-        );
+        vec4f(clip_position, 0, 1),
+        uv,
+        world_position,
+        record_range,
+        vec3f(lighting_data.w, cutoff_and_roof),
+        anchor_light,
+        tint_and_emission,
+    );
 }
 
-fn coverage(alpha: f32, options: vec3f) -> f32 {
-    let a = alpha * options.x;
+fn coverage(texture_alpha: f32, coverage_settings: vec3f) -> f32 {
+    let tinted_alpha = texture_alpha * coverage_settings.x;
+    let alpha_cutoff = coverage_settings.y;
 
-    let cutoff = options.y;
-
-    // Opaque.
-    if cutoff < -1.5 {
+    // The CPU encodes opaque sprites with -2 and blended sprites with -1.
+    if alpha_cutoff < -1.5 {
         return 1.0;
     }
-
-    // Alpha mask.
-    if cutoff >= 0.0 {
-        return select(0.0, 1.0, a >= cutoff);
+    if alpha_cutoff >= 0.0 {
+        return select(0.0, 1.0, tinted_alpha >= alpha_cutoff);
     }
 
-    // Ordinary alpha blending.
-    return clamp(a, 0.0, 1.0);
+    return clamp(tinted_alpha, 0.0, 1.0);
 }
 
 @fragment
-fn mixed_fragment(v: ReceiverVertex) -> @location(0) vec4f {
-    let texel = textureSample(artwork, artwork_sampler, v.uv);
-    let a = coverage(texel.a, v.options);
-    if a <= 0.0 {
+fn mixed_fragment(vertex: ReceiverVertex) -> @location(0) vec4f {
+    let texel = textureSample(artwork, artwork_sampler, vertex.uv);
+    let sprite_alpha = coverage(texel.a, vertex.coverage_settings);
+    if sprite_alpha <= 0.0 {
         discard;
     }
 
-    let pixel = vec2i(v.position.xy);
-    let local = textureLoad(points, pixel, 0);
-    var desired = vec3f(v.material.w);
+    let pixel = vec2i(vertex.position.xy);
+    let point_sample = textureLoad(point_map, pixel, 0);
 
-    if v.material.w < 0.0 {
-        if v.options.z > 0.0 {
-            desired = v.fixed_light;
+    // Negative emission selects lighting from the scene.
+    var sprite_light = vec3f(vertex.tint_and_emission.w);
+    if vertex.tint_and_emission.w < 0.0 {
+        if vertex.coverage_settings.z > 0.0 {
+            sprite_light = vertex.anchor_light;
         } else {
-            desired = irradiance(v.world, v.limits, local.a);
+            sprite_light = irradiance(vertex.world_position, vertex.record_range, point_sample.a);
         }
     }
 
     // Always correct against the background at this pixel, even for anchored sprites.
-    let albedo = texel.rgb * v.material.rgb;
-    let delta = albedo * (desired - ground_light(pixel, local));
-    return vec4f(delta, a);
+    let albedo = texel.rgb * vertex.tint_and_emission.rgb;
+    let correction = albedo * (sprite_light - ground_light(pixel, point_sample));
+    return vec4f(correction, sprite_alpha);
 }

@@ -14,14 +14,13 @@ pub(crate) fn install_renderer(app: &mut App) {
     // Public diagnostics belong to the main world.
     app.init_resource::<LightingStats>();
 
-    let Some(render) = app.get_sub_app_mut(RenderApp) else {
+    let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
         return;
     };
 
-    render
+    render_app
         .init_resource::<Frames>()
-        // Publish the previous frame before reusing
-        // its buffers for the next extraction.
+        // Publish the previous frame before reusing its buffers for the next extraction.
         .add_systems(ExtractSchedule, (LightingStats::publish, extract).chain())
         .add_systems(
             Core2d,
