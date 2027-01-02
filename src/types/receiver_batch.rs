@@ -70,10 +70,18 @@ impl ReceiverBatch {
         }
     }
 
-    pub(crate) fn push_lamp(&mut self, light: &PointLight, world_position: Vec2, light_instance: [f32; 12]) {
+    pub(crate) fn push_lamp(
+        &mut self,
+        light: &PointLight,
+        world_position: Vec2,
+        light_instance: [f32; 12],
+        excluded_owner: Option<Entity>,
+    ) {
         if self.enabled {
             let radiance = Vec3::from_slice(&light_instance[6..9]);
-            self.lamps.push(Source::point(light, world_position, radiance));
+
+            self.lamps
+                .push(Source::point(light, world_position, radiance, excluded_owner));
         }
     }
 

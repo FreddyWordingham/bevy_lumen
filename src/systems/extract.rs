@@ -67,8 +67,9 @@ fn xy_projection(world_to_clip_3d: Mat4) -> Option<(Affine2, Rect)> {
 enum PointTarget {
     /// A light that can contribute to the visible ground illumination.
     Ground([f32; 12]),
+
     /// A light required exclusively by offscreen anchored samples.
-    AnchorsOnly(Source),
+    AnchorsOnly(Vec3),
 }
 
 /// Classify a point light for this camera.
@@ -106,7 +107,7 @@ fn point_target(
 
     // Anchor-only lights never occupy a ground shadow tile.
     if !reaches_ground {
-        return Some(PointTarget::AnchorsOnly(Source::point(light, world_position, radiance)));
+        return Some(PointTarget::AnchorsOnly(radiance));
     }
 
     // Project both axes to preserve the light footprint under camera rotation.
@@ -140,7 +141,7 @@ fn allocate_light_shadows(
     frame: &mut Frame,
     lighting: &Lighting,
     shadow_index: &ShadowIndex,
-    casters: &Query<&ShadowCaster>,
+    receivers: &Receivers,
     shadow_mesh: &mut ShadowMesh,
     atlas_settings: ShadowAtlasSettings,
 ) {
@@ -157,30 +158,47 @@ fn allocate_light_shadows(
     let mut remaining_tiles = atlas_settings.capacity();
     let mut dropped_lights = 0;
     let mut overflow_count = 0;
+
     atlas_state.projection_count = 0;
 
     candidates.retain(|lamp| {
+        // Apply the same exclusion before probing overflow or updating the cached shadow.
+        let blocking_caster = |caster_entity| {
+            if lamp
+                .excluded_owner
+                .is_some_and(|owner| receivers.owner(caster_entity) == owner)
+            {
+                return None;
+            }
+
+            receivers.casters.get(caster_entity).ok()
+        };
+
         if remaining_tiles == 0 {
             // Overflow only affects lights with at least one projected shadow.
             if overflow_count == atlas_state.overflow_probes.len() {
                 atlas_state.overflow_probes.push(default());
             }
+
             let overflow_probe = &mut atlas_state.overflow_probes[overflow_count];
+
             overflow_count += 1;
 
             let mut needs_tile = false;
+
             shadow_index.visit_point(
                 &lamp.light,
                 lamp.world_position,
                 lighting.dynamic_shadows,
                 |caster_entity, footprint| {
-                    if !needs_tile && casters.contains(caster_entity) {
+                    if !needs_tile && blocking_caster(caster_entity).is_some() {
                         needs_tile = overflow_probe.blocks(lamp, footprint, shadow_mesh, &mut atlas_state.projection_count);
                     }
                 },
             );
 
             let mut light = lamp.light;
+
             if needs_tile {
                 match atlas_settings.overflow {
                     ShadowAtlasOverflow::DropLight => {
@@ -196,12 +214,16 @@ fn allocate_light_shadows(
 
             // The zero tile width tells the ground shader to skip the shadow mask.
             // Apply the same decision to receivers without modifying the light component.
-            frame.receivers.push_lamp(&light, lamp.world_position, lamp.instance);
+            frame
+                .receivers
+                .push_lamp(&light, lamp.world_position, lamp.instance, lamp.excluded_owner);
+
             frame.light_instances.push(lamp.instance);
             return false;
         }
 
         let cached_shadow = atlas_state.shadow_cache.entry(lamp.light_entity).or_default();
+
         cached_shadow.begin(lamp);
 
         shadow_index.visit_point(
@@ -209,8 +231,9 @@ fn allocate_light_shadows(
             lamp.world_position,
             lighting.dynamic_shadows,
             |caster_entity, footprint| {
-                if let Ok(caster) = casters.get(caster_entity) {
+                if let Some(caster) = blocking_caster(caster_entity) {
                     let opacity = caster.opacity.clamp(0.0, 1.0);
+
                     atlas_state.projection_count +=
                         usize::from(cached_shadow.visit(lamp, caster_entity, footprint, opacity, shadow_mesh));
                 }
@@ -219,7 +242,10 @@ fn allocate_light_shadows(
 
         // A light without projected shadows needs no tile.
         if !cached_shadow.finish() {
-            frame.receivers.push_lamp(&lamp.light, lamp.world_position, lamp.instance);
+            frame
+                .receivers
+                .push_lamp(&lamp.light, lamp.world_position, lamp.instance, lamp.excluded_owner);
+
             frame.light_instances.push(lamp.instance);
             return false;
         }
@@ -232,7 +258,9 @@ fn allocate_light_shadows(
 
     // Receivers use the same admitted lights as the ground pass.
     for lamp in &*candidates {
-        frame.receivers.push_lamp(&lamp.light, lamp.world_position, lamp.instance);
+        frame
+            .receivers
+            .push_lamp(&lamp.light, lamp.world_position, lamp.instance, lamp.excluded_owner);
     }
 
     atlas::allocate(candidates, frame, atlas_settings, dropped_lights);
@@ -304,7 +332,6 @@ pub(crate) fn extract(
     shadow_index: Extract<Res<ShadowIndex>>,
     roof_index: Extract<Res<RoofIndex>>,
     cameras: Extract<Query<CameraData, With<Camera2d>>>,
-    casters: Extract<Query<&ShadowCaster>>,
     point_lights: Extract<Query<LightData>>,
     device: Option<Res<RenderDevice>>,
     mut frames: ResMut<Frames>,
@@ -337,16 +364,15 @@ pub(crate) fn extract(
             continue;
         };
 
+        let has_sprites = !receivers.sprites.is_empty();
+
         let frame = frames.0.entry(camera_entity).or_default();
-        frame.begin(
-            &lighting,
-            atlas_settings.atlas_size,
-            camera_options.show_mask,
-            !receivers.sprites.is_empty(),
-        );
+        let show_mask = camera_options.show_mask;
+
+        frame.begin(&lighting, atlas_settings.atlas_size, show_mask, has_sprites);
 
         // Roof coverage also applies at night and with cast shadows disabled.
-        if !camera_options.show_mask {
+        if !show_mask {
             extract_roofs(frame, &roof_index, world_to_clip, view_bounds);
         }
 
@@ -356,11 +382,14 @@ pub(crate) fn extract(
         // Visible sprites can sample lights outside the camera bounds through their anchors.
         let anchor_bounds = receivers.collect(&mut frame.receivers, view_bounds, camera_layers.unwrap_or_default());
 
-        if !camera_options.show_mask && lighting.point_light_scale > 0.0 {
+        if !show_mask && lighting.point_light_scale > 0.0 {
             let unit_diameter_pixels = atlas::unit_diameter(world_to_clip, target_size);
 
             for (light_entity, light, light_transform, priority) in &point_lights {
                 let world_position = light_transform.translation().xy();
+
+                let excluded_owner = || (!light.self_occlusion).then(|| receivers.owner(light_entity));
+
                 let instance = match point_target(
                     light,
                     world_position,
@@ -370,23 +399,29 @@ pub(crate) fn extract(
                     anchor_bounds,
                 ) {
                     Some(PointTarget::Ground(instance)) => instance,
-                    Some(PointTarget::AnchorsOnly(source)) => {
-                        anchor_only_lights.push(source);
+
+                    Some(PointTarget::AnchorsOnly(radiance)) => {
+                        anchor_only_lights.push(Source::point(light, world_position, radiance, excluded_owner()));
+
                         continue;
                     }
+
                     None => continue,
                 };
 
                 // Unshadowed lights bypass atlas allocation.
                 if !lighting.static_shadows || !light.shadows || !light.height.is_finite() || light.height <= 0.0 {
-                    frame.receivers.push_lamp(light, world_position, instance);
+                    frame.receivers.push_lamp(light, world_position, instance, None);
+
                     frame.light_instances.push(instance);
                     continue;
                 }
 
                 let previous_tile_size = frame.atlas_state.requested_sizes.get(&light_entity).copied();
+
                 candidates.push(Candidate {
                     light_entity,
+                    excluded_owner: excluded_owner(),
                     priority: priority.map_or(0, |shadow_priority| shadow_priority.0),
                     light: *light,
                     world_position,
@@ -404,7 +439,7 @@ pub(crate) fn extract(
             frame,
             &lighting,
             &shadow_index,
-            &casters,
+            &receivers,
             &mut shadow_mesh,
             atlas_settings,
         );
@@ -426,7 +461,7 @@ pub(crate) fn extract(
             frame,
             &lighting,
             &shadow_index,
-            &casters,
+            &receivers.casters,
             &mut shadow_mesh,
             world_to_clip,
             view_bounds,

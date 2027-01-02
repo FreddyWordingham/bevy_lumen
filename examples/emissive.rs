@@ -1,6 +1,7 @@
 use bevy::{
     camera::{Hdr, ScalingMode},
     core_pipeline::tonemapping::Tonemapping,
+    input::common_conditions::input_just_pressed,
     post_process::bloom::Bloom,
     prelude::*,
 };
@@ -18,6 +19,7 @@ fn main() {
             Update,
             (
                 toggle_gizmos,
+                toggle_self_occlusion.run_if(input_just_pressed(KeyCode::KeyO)),
                 update_day_clock,
                 update_lighting.run_if(resource_changed::<DayClock>),
             ),
@@ -59,6 +61,7 @@ fn spawn_terrain(mut commands: Commands) {
             } else {
                 Color::srgb(0.68, 0.78, 0.63)
             };
+
             commands.spawn((
                 Sprite::from_color(colour, Vec2::ONE),
                 Transform::from_xyz(f32::from(tile_x) + 0.5, f32::from(tile_y) + 0.5, 0.0),
@@ -69,22 +72,28 @@ fn spawn_terrain(mut commands: Commands) {
 
 const ALTAR_LIGHT_INTENSITY: f32 = 0.2;
 
+#[derive(Component)]
+struct Altar;
+
 fn spawn_altar(mut commands: Commands, asset_server: Res<AssetServer>) {
     let artwork_size = vec2(3.0, 2.6);
     let light_colour = LinearRgba::rgb(0.55, 1.0, 0.25);
     let top_height = 1.0;
 
-    // The altar receives the same lighting as the floor.
     commands
         .spawn((
+            Altar,
             Sprite {
                 image: asset_server.load("altar.png"),
                 custom_size: Some(artwork_size),
                 ..default()
             },
             PointLight {
+                color: light_colour,
+                radius: 7.0,
                 intensity: ALTAR_LIGHT_INTENSITY,
-                ..PointLight::new(7.0, light_colour)
+                self_occlusion: false,
+                ..default()
             },
             Transform::from_xyz(0.0, 0.0, 2.0),
             ShadowCaster {
@@ -109,16 +118,23 @@ fn spawn_altar(mut commands: Commands, asset_server: Res<AssetServer>) {
 }
 
 fn update_day_clock(time: Res<Time>, mut day_clock: ResMut<DayClock>, mut window: Single<&mut Window>) {
-    day_clock.fraction += time.delta_secs() / 60.0; // Example: 1 minute per second
+    day_clock.fraction += time.delta_secs() / 60.0;
+
     if day_clock.fraction > 1.0 {
         day_clock.fraction -= 1.0;
     }
 
-    window.title = format!("Day Clock: {:.2}", day_clock.fraction);
+    window.title = format!("Day Clock: {:.2}", day_clock.fraction,);
 }
 
 fn update_lighting(day_clock: Res<DayClock>, lighting_settings: Res<LightingSettings>, mut lighting: ResMut<Lighting>) {
     lighting.set_time(day_clock.fraction, &lighting_settings);
+}
+
+fn toggle_self_occlusion(mut light: Single<&mut PointLight, With<Altar>>) {
+    light.self_occlusion = !light.self_occlusion;
+
+    info!("Altar self-occlusion is {}", light.self_occlusion,);
 }
 
 fn toggle_gizmos(

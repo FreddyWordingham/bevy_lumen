@@ -30,13 +30,13 @@ type Tagged = Or<(With<ShadowReceiver>, With<Emissive>)>;
 pub(crate) struct Receivers<'w, 's> {
     pub(crate) sprites: Query<'w, 's, Visual, Tagged>,
     owners: Query<'w, 's, &'static ShadowOwner>,
-    casters: Query<'w, 's, &'static ShadowCaster>,
+    pub(super) casters: Query<'w, 's, &'static ShadowCaster>,
     images: Option<Res<'w, Assets<Image>>>,
     layouts: Option<Res<'w, Assets<TextureAtlasLayout>>>,
 }
 
 impl Receivers<'_, '_> {
-    fn owner(&self, entity: Entity) -> Entity {
+    pub(super) fn owner(&self, entity: Entity) -> Entity {
         self.owners.get(entity).map_or(entity, |owner| owner.0)
     }
 
@@ -54,18 +54,22 @@ impl Receivers<'_, '_> {
         batch
             .light_records
             .push(light.position_or_direction.extend(light.radius).to_array());
+
         let radiance_row = batch.light_records.push(light.radiance.extend(0.0).to_array());
 
         if light.shadows {
             shadow_index.visit_rect(ray_bounds, |caster_entity, footprint| {
-                // A sprite never receives shadows from its own caster entities.
-                if self.owner(caster_entity) == owner {
+                // Always skip the receiver's own casters and respect the emitter's exclusion.
+                let caster_owner = self.owner(caster_entity);
+
+                if caster_owner == owner || light.excluded_owner == Some(caster_owner) {
                     return;
                 }
 
                 let Ok(caster) = self.casters.get(caster_entity) else {
                     return;
                 };
+
                 if !include_dynamic && caster.mobility == ShadowMobility::Dynamic {
                     return;
                 }
@@ -73,10 +77,12 @@ impl Receivers<'_, '_> {
                 // Share each caster outline across all lights and receivers in this batch.
                 let outline_offset = *batch.outline_offsets.entry(caster_entity).or_insert_with(|| {
                     let vertices = footprint.vertices();
+
                     let outline_start = batch.caster_planes.push([vertices.len() as f32, 0.0, 0.0, 0.0]);
 
                     for (&edge_start, &edge_end) in vertices.iter().zip(vertices.iter().cycle().skip(1)) {
                         let inward_normal = (edge_end - edge_start).perp();
+
                         batch
                             .caster_planes
                             .push([inward_normal.x, inward_normal.y, edge_start.x, edge_start.y]);
@@ -128,6 +134,7 @@ impl Receivers<'_, '_> {
                 radius: 0.0,
                 radiance: sun.radiance,
                 shadows: cast_shadows && max_shadow_length > 0.0,
+                excluded_owner: None,
             };
             self.push_light_record(batch, shadow_index, owner, ray_bounds, sun_source, lighting.dynamic_shadows);
         }

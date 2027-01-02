@@ -5,6 +5,10 @@ use crate::components::PointLight;
 /// One visible lamp awaiting atlas placement.
 pub(crate) struct Candidate {
     pub(crate) light_entity: Entity,
+
+    /// Ignore casters belonging to this owner during shadow projection.
+    pub(crate) excluded_owner: Option<Entity>,
+
     pub(crate) priority: i16,
     pub(crate) light: PointLight,
     pub(crate) world_position: Vec2,
