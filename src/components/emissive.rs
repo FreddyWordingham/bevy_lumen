@@ -1,6 +1,7 @@
 use bevy::prelude::*;
 
-/// Draw a sprite at a fixed linear brightness, independent of scene lighting.
+/// Draw a sprite at a base linear brightness, independent of scene lighting.
+/// Add [`crate::LightFlicker`] to vary this brightness over time.
 ///
 /// Use this on a separate sprite for a screen, flame or illuminated window.
 /// The sprite supplies the texture, tint and coverage.
@@ -25,9 +26,9 @@ impl Default for Emissive {
 }
 
 impl Emissive {
-    pub(crate) const fn strength(self) -> f32 {
+    pub(crate) fn strength(self, multiplier: f32) -> f32 {
         if self.intensity.is_finite() {
-            self.intensity.clamp(0.0, 65504.0)
+            (self.intensity * multiplier).clamp(0.0, 65504.0)
         } else {
             0.0
         }

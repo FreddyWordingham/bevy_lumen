@@ -19,6 +19,7 @@ fn main() {
             Update,
             (
                 toggle_gizmos,
+                toggle_flicker.run_if(input_just_pressed(KeyCode::KeyF)),
                 toggle_self_occlusion.run_if(input_just_pressed(KeyCode::KeyO)),
                 update_day_clock,
                 update_lighting.run_if(resource_changed::<DayClock>),
@@ -70,51 +71,59 @@ fn spawn_terrain(mut commands: Commands) {
     }
 }
 
-const ALTAR_LIGHT_INTENSITY: f32 = 0.2;
+const ALTAR_FLICKER: LightFlicker = LightFlicker {
+    amplitude: 0.55,
+    frequency_hz: 12.0,
+    seed: Some(42),
+};
 
 #[derive(Component)]
-struct Altar;
+struct AltarFlame;
 
 fn spawn_altar(mut commands: Commands, asset_server: Res<AssetServer>) {
     let artwork_size = vec2(3.0, 2.6);
-    let light_colour = LinearRgba::rgb(0.55, 1.0, 0.25);
     let top_height = 1.0;
 
-    commands
+    let altar = commands
         .spawn((
-            Altar,
             Sprite {
                 image: asset_server.load("altar.png"),
                 custom_size: Some(artwork_size),
-                ..default()
-            },
-            PointLight {
-                color: light_colour,
-                radius: 7.0,
-                intensity: ALTAR_LIGHT_INTENSITY,
-                self_occlusion: false,
                 ..default()
             },
             Transform::from_xyz(0.0, 0.0, 2.0),
             ShadowCaster {
                 shape: OccluderShape::Rect(vec2(2.75, 1.2)),
                 top_height,
-                mobility: ShadowMobility::Static,
                 local_transform: Isometry2d::from_xy(0.0, -0.55),
                 ..default()
             },
             ShadowReceiver::Top { height: top_height },
         ))
-        .with_child((
-            Sprite {
-                image: asset_server.load("emissive.png"),
-                color: Color::linear_rgb(0.42, 1.0, 0.20),
-                custom_size: Some(artwork_size),
-                ..default()
-            },
-            Emissive { intensity: 7.0 },
-            Transform::from_xyz(0.0, 0.0, 0.01),
-        ));
+        .id();
+
+    // The flame sprite, bloom and pool of light share a single flicker pattern.
+    commands.spawn((
+        AltarFlame,
+        ChildOf(altar),
+        ShadowOwner(altar),
+        ALTAR_FLICKER,
+        Sprite {
+            image: asset_server.load("emissive.png"),
+            color: Color::linear_rgb(0.42, 1.0, 0.20),
+            custom_size: Some(artwork_size),
+            ..default()
+        },
+        Emissive { intensity: 7.0 },
+        PointLight {
+            color: LinearRgba::rgb(0.55, 1.0, 0.25),
+            radius: 7.0,
+            intensity: 0.2,
+            self_occlusion: false,
+            ..default()
+        },
+        Transform::from_xyz(0.0, 0.0, 0.01),
+    ));
 }
 
 fn update_day_clock(time: Res<Time>, mut day_clock: ResMut<DayClock>, mut window: Single<&mut Window>) {
@@ -131,7 +140,7 @@ fn update_lighting(day_clock: Res<DayClock>, lighting_settings: Res<LightingSett
     lighting.set_time(day_clock.fraction, &lighting_settings);
 }
 
-fn toggle_self_occlusion(mut light: Single<&mut PointLight, With<Altar>>) {
+fn toggle_self_occlusion(mut light: Single<&mut PointLight, With<AltarFlame>>) {
     light.self_occlusion = !light.self_occlusion;
 
     info!("Altar self-occlusion is {}", light.self_occlusion,);
@@ -159,4 +168,16 @@ fn toggle_gizmos(
             commands.insert_resource(all_layers);
         }
     }
+}
+
+fn toggle_flicker(mut commands: Commands, flame: Single<(Entity, Has<LightFlicker>), With<AltarFlame>>) {
+    let (entity, enabled) = *flame;
+
+    if enabled {
+        commands.entity(entity).remove::<LightFlicker>();
+    } else {
+        commands.entity(entity).insert(ALTAR_FLICKER);
+    }
+
+    info!("Altar flicker is {}", !enabled);
 }

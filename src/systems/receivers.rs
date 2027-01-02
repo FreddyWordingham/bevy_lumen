@@ -7,7 +7,7 @@ use bevy::{
 };
 
 use crate::{
-    components::{Emissive, LightAnchor, ShadowCaster, ShadowOwner, ShadowReceiver},
+    components::{Emissive, LightAnchor, LightFlicker, ShadowCaster, ShadowOwner, ShadowReceiver},
     resources::{Lighting, RoofIndex, ShadowIndex},
     types::{LightIndex, ReceiverBatch, ShadowMobility, Source},
 };
@@ -29,13 +29,28 @@ type Tagged = Or<(With<ShadowReceiver>, With<Emissive>)>;
 #[derive(SystemParam)]
 pub(crate) struct Receivers<'w, 's> {
     pub(crate) sprites: Query<'w, 's, Visual, Tagged>,
+
+    flickers: Query<'w, 's, &'static LightFlicker>,
+    time: Option<Res<'w, Time<Virtual>>>,
+
     owners: Query<'w, 's, &'static ShadowOwner>,
     pub(super) casters: Query<'w, 's, &'static ShadowCaster>,
+
     images: Option<Res<'w, Assets<Image>>>,
     layouts: Option<Res<'w, Assets<TextureAtlasLayout>>>,
 }
 
 impl Receivers<'_, '_> {
+    pub(super) fn flicker_multiplier(&self, entity: Entity) -> f32 {
+        let Ok(flicker) = self.flickers.get(entity) else {
+            return 1.0;
+        };
+
+        self.time
+            .as_ref()
+            .map_or(1.0, |time| flicker.multiplier(entity, time.elapsed_secs_f64()))
+    }
+
     pub(super) fn owner(&self, entity: Entity) -> Entity {
         self.owners.get(entity).map_or(entity, |owner| owner.0)
     }
@@ -292,9 +307,10 @@ impl Receivers<'_, '_> {
                         light_index,
                         first_anchor_only_light,
                     );
+
                     -1.0
                 },
-                Emissive::strength,
+                |emission| emission.strength(self.flicker_multiplier(sprite_entity)),
             );
 
             batch.image_ids.push(sprite.image.id());

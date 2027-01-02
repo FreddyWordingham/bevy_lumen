@@ -4,6 +4,7 @@ use bevy::prelude::*;
 ///
 /// Height is measured from the ground, independently of sprite sorting on Z.
 /// Add [`crate::GridLight`] to opt into gameplay illumination.
+/// Add [`crate::LightFlicker`] to vary the rendered intensity over time.
 #[derive(Component, Clone, Copy, Debug)]
 #[require(Transform)]
 pub struct PointLight {

@@ -13,8 +13,8 @@ mod types;
 mod utils;
 
 pub use components::{
-    Emissive, GridLight, GridLightOffset, LightAnchor, LumenCamera, PointLight, Roof, ShadowAtlasSettings, ShadowCaster,
-    ShadowOwner, ShadowPriority, ShadowReceiver,
+    Emissive, GridLight, GridLightOffset, LightAnchor, LightFlicker, LumenCamera, PointLight, Roof, ShadowAtlasSettings,
+    ShadowCaster, ShadowOwner, ShadowPriority, ShadowReceiver,
 };
 pub use errors::LightGridError;
 pub use plugin::LumenPlugin;
@@ -34,9 +34,9 @@ pub mod prelude {
     pub use crate::LumenGizmos;
     pub use crate::{
         AmbientLightSettings, CameraLightingStats, CellLight, DayCycleSettings, DirectionalLight, DirectionalLightSettings,
-        Emissive, GridLight, GridLightOffset, IlluminationGrid, LightAnchor, LightGridError, LightGridStats, Lighting,
-        LightingSettings, LightingStats, LumenCamera, LumenFixedUpdateSet, LumenPlugin, LumenPostUpdateSet, OccluderShape,
-        PointLight, PointLightSettings, Roof, RoofIndex, ShadowAtlasOverflow, ShadowAtlasSettings, ShadowCaster,
+        Emissive, GridLight, GridLightOffset, IlluminationGrid, LightAnchor, LightFlicker, LightGridError, LightGridStats,
+        Lighting, LightingSettings, LightingStats, LumenCamera, LumenFixedUpdateSet, LumenPlugin, LumenPostUpdateSet,
+        OccluderShape, PointLight, PointLightSettings, Roof, RoofIndex, ShadowAtlasOverflow, ShadowAtlasSettings, ShadowCaster,
         ShadowFootprint, ShadowIndex, ShadowMesh, ShadowMobility, ShadowOwner, ShadowPriority, ShadowReceiver,
     };
 }

@@ -82,28 +82,40 @@ fn point_target(
     world_to_clip: Affine2,
     view_bounds: Rect,
     anchor_bounds: Option<Rect>,
+    flicker_multiplier: impl FnOnce() -> f32,
 ) -> Option<PointTarget> {
     let radius = light.radius;
+
     if !(world_position.is_finite() && radius > 0.0 && radius <= PointLight::MAX_RADIUS) {
         return None;
     }
 
     let light_reaches = |area: Rect| {
         let nearest_point = world_position.clamp(area.min, area.max);
+
         world_position.distance_squared(nearest_point) < radius * radius
     };
+
     let reaches_ground = light_reaches(view_bounds);
+
     if !reaches_ground && !anchor_bounds.is_some_and(light_reaches) {
         return None;
     }
 
     let color = light.color;
+
     let radiance = vec3(color.red, color.green, color.blue) * (light.intensity * intensity_scale);
+
     if light.intensity <= 0.0 || intensity_scale <= 0.0 || !radiance.is_finite() || radiance.max_element() <= 0.0 {
         return None;
     }
 
-    let radiance = radiance.max(Vec3::ZERO);
+    // Sample once per visible light before separating ground and anchor-only paths.
+    let radiance = radiance.max(Vec3::ZERO) * flicker_multiplier();
+
+    if !radiance.is_finite() {
+        return None;
+    }
 
     // Anchor-only lights never occupy a ground shadow tile.
     if !reaches_ground {
@@ -112,8 +124,11 @@ fn point_target(
 
     // Project both axes to preserve the light footprint under camera rotation.
     let clip_centre = world_to_clip.transform_point2(world_position);
+
     let clip_axis_x = world_to_clip.transform_vector2(Vec2::X * radius);
+
     let clip_axis_y = world_to_clip.transform_vector2(Vec2::Y * radius);
+
     if !clip_centre.is_finite() || !clip_axis_x.is_finite() || !clip_axis_y.is_finite() {
         return None;
     }
@@ -397,6 +412,7 @@ pub(crate) fn extract(
                     world_to_clip,
                     view_bounds,
                     anchor_bounds,
+                    || receivers.flicker_multiplier(light_entity),
                 ) {
                     Some(PointTarget::Ground(instance)) => instance,
 
