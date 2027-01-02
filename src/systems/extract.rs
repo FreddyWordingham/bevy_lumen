@@ -31,7 +31,7 @@ type CameraData = (
 );
 
 /// World-to-clip transformation and conservative visible world bounds.
-fn camera_mapping(camera: &Camera, camera_transform: &GlobalTransform) -> Option<(Affine2, Rect)> {
+pub(super) fn camera_mapping(camera: &Camera, camera_transform: &GlobalTransform) -> Option<(Affine2, Rect)> {
     if !camera.is_active || camera.viewport.is_some() {
         return None;
     }

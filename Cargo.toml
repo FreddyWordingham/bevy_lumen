@@ -11,9 +11,11 @@ categories = ["game-development", "graphics", "rendering"]
 readme = "README.md"
 
 [features]
+gizmos = ["bevy/bevy_gizmos_render"]
 visualizer = [
+    "gizmos",
     "bevy/async_executor",
-    "bevy/bevy_gizmos_render",
+    "bevy/bevy_post_process",
     "bevy/bevy_ui_render",
     "bevy/bevy_winit",
     "bevy/default_font",

@@ -8,7 +8,7 @@ fn main() {
     App::new()
         .add_plugins((DefaultPlugins, CameraPlugin, LumenPlugin))
         .init_resource::<DayClock>()
-        .add_systems(Startup, (spawn_camera, spawn_terrain, spawn_block))
+        .add_systems(Startup, (spawn_camera, spawn_terrain, spawn_block, spawn_lights))
         .add_systems(
             Update,
             (update_day_clock, update_lighting.run_if(resource_changed::<DayClock>)),
@@ -64,6 +64,15 @@ fn spawn_block(mut commands: Commands) {
         Transform::from_xyz(0.0, 0.0, 1.0),
         ShadowCaster::new(OccluderShape::Rect(footprint), top_height, ShadowMobility::Static),
         ShadowReceiver::Top { height: top_height },
+    ));
+}
+
+fn spawn_lights(mut commands: Commands) {
+    let colour = LinearRgba::rgb(1.0, 0.55, 0.22);
+    commands.spawn((
+        Sprite::from_color(Color::srgb(1.0, 0.85, 0.45), Vec2::splat(0.25)),
+        PointLight::new(7.0, colour),
+        Transform::from_xyz(-2.5, 1.5, 2.0),
     ));
 }
 

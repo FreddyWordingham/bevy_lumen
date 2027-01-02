@@ -169,7 +169,7 @@ impl Receivers<'_, '_> {
     }
 
     /// Resolve sprite size and signed UV extents after cropping and flipping.
-    fn sprite_region(&self, sprite: &Sprite) -> Option<(Vec2, Vec2, Vec2)> {
+    pub(super) fn sprite_region(&self, sprite: &Sprite) -> Option<(Vec2, Vec2, Vec2)> {
         let image_size = self.images.as_ref()?.get(&sprite.image)?.size().as_vec2();
         let atlas_rect = match &sprite.texture_atlas {
             Some(texture_atlas) => texture_atlas.texture_rect(self.layouts.as_ref()?)?.as_rect(),
@@ -402,7 +402,7 @@ const fn alpha_cutoff(alpha_mode: SpriteAlphaMode) -> f32 {
 }
 
 /// Resolve the lighting sample in world space.
-fn anchor_sample(transform: &GlobalTransform, light_offset: Option<&LightAnchor>) -> Vec2 {
+pub(super) fn anchor_sample(transform: &GlobalTransform, light_offset: Option<&LightAnchor>) -> Vec2 {
     light_offset.map_or_else(
         || transform.translation().xy(),
         |light_anchor| transform.transform_point(light_anchor.0.extend(0.0)).xy(),
@@ -410,7 +410,7 @@ fn anchor_sample(transform: &GlobalTransform, light_offset: Option<&LightAnchor>
 }
 
 /// A sprite's world centre, axes and bounding box for the current camera.
-fn sprite_geometry(
+pub(super) fn sprite_geometry(
     local_to_world: Mat4,
     sprite_anchor: Vec2,
     sprite_size: Vec2,

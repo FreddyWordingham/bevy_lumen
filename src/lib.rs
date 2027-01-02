@@ -18,6 +18,8 @@ pub use components::{
 };
 pub use errors::LightGridError;
 pub use plugin::LumenPlugin;
+#[cfg(feature = "gizmos")]
+pub use resources::LumenGizmos;
 pub use resources::{CameraLightingStats, IlluminationGrid, Lighting, LightingSettings, LightingStats, RoofIndex, ShadowIndex};
 pub use sets::{LumenFixedUpdateSet, LumenPostUpdateSet};
 pub use settings::{AmbientLightSettings, DayCycleSettings, DirectionalLightSettings, PointLightSettings};
@@ -28,6 +30,8 @@ pub use types::{
 
 /// Common imports for the lighting plugin and its settings.
 pub mod prelude {
+    #[cfg(feature = "gizmos")]
+    pub use crate::LumenGizmos;
     pub use crate::{
         AmbientLightSettings, CameraLightingStats, CellLight, DayCycleSettings, DirectionalLight, DirectionalLightSettings,
         Emissive, GridLight, GridLightOffset, IlluminationGrid, LightAnchor, LightGridError, LightGridStats, Lighting,

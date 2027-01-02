@@ -1,0 +1,153 @@
+use bevy::{
+    camera::{Hdr, ScalingMode},
+    core_pipeline::tonemapping::Tonemapping,
+    post_process::bloom::Bloom,
+    prelude::*,
+};
+use bevy_lumen::{PointLight, prelude::*};
+
+mod shared;
+use shared::CameraPlugin;
+
+fn main() {
+    App::new()
+        .add_plugins((DefaultPlugins, CameraPlugin, LumenPlugin))
+        .init_resource::<DayClock>()
+        .add_systems(Startup, (spawn_camera, spawn_terrain, spawn_block, spawn_lights))
+        .add_systems(
+            Update,
+            (
+                toggle_gizmos,
+                update_day_clock,
+                update_lighting.run_if(resource_changed::<DayClock>),
+            ),
+        )
+        .run();
+}
+
+#[derive(Resource)]
+struct DayClock {
+    fraction: f32,
+}
+
+impl Default for DayClock {
+    fn default() -> Self {
+        Self { fraction: 0.20 }
+    }
+}
+
+fn spawn_camera(mut commands: Commands) {
+    commands.spawn((
+        Camera2d,
+        LumenCamera::default(),
+        Hdr,
+        Tonemapping::SomewhatBoringDisplayTransform,
+        Bloom::default(),
+        Projection::Orthographic(OrthographicProjection {
+            scaling_mode: ScalingMode::FixedVertical { viewport_height: 10.0 },
+            ..OrthographicProjection::default_2d()
+        }),
+    ));
+}
+
+fn spawn_terrain(mut commands: Commands) {
+    // Each square measures one metre on the ground.
+    for tile_y in -5_i16..5 {
+        for tile_x in -5_i16..5 {
+            let colour = if (tile_x + tile_y) % 2 == 0 {
+                Color::srgb(0.63, 0.73, 0.58)
+            } else {
+                Color::srgb(0.68, 0.78, 0.63)
+            };
+            commands.spawn((
+                Sprite::from_color(colour, Vec2::ONE),
+                Transform::from_xyz(f32::from(tile_x) + 0.5, f32::from(tile_y) + 0.5, 0.0),
+            ));
+        }
+    }
+}
+
+fn spawn_block(mut commands: Commands) {
+    let footprint = Vec2::splat(2.0);
+    let top_height = 2.0;
+
+    commands.spawn((
+        Sprite::from_color(Color::srgb(0.94, 0.46, 0.19), footprint),
+        Transform::from_xyz(0.0, 0.0, 1.0),
+        ShadowCaster::new(OccluderShape::Rect(footprint), top_height, ShadowMobility::Static),
+        ShadowReceiver::Top { height: top_height },
+    ));
+}
+
+const ALTAR_LIGHT_INTENSITY: f32 = 0.2;
+
+fn spawn_lights(mut commands: Commands, asset_server: Res<AssetServer>) {
+    let artwork_size = vec2(3.0, 2.6);
+    let light_colour = LinearRgba::rgb(0.55, 1.0, 0.25);
+    let footprint = vec2(2.7, 1.8);
+    let top_height = 1.0;
+
+    // The altar receives the same lighting as the floor.
+    commands
+        .spawn((
+            Sprite {
+                image: asset_server.load("alter.png"),
+                custom_size: Some(artwork_size),
+                ..default()
+            },
+            PointLight {
+                intensity: ALTAR_LIGHT_INTENSITY,
+                ..PointLight::new(7.0, light_colour)
+            },
+            Transform::from_xyz(-2.5, 1.5, 2.0),
+            ShadowCaster::new(OccluderShape::Rect(footprint), top_height, ShadowMobility::Static),
+            ShadowReceiver::Top { height: top_height },
+        ))
+        .with_child((
+            Sprite {
+                image: asset_server.load("emissive.png"),
+                color: Color::linear_rgb(0.42, 1.0, 0.20),
+                custom_size: Some(artwork_size),
+                ..default()
+            },
+            Emissive { intensity: 7.0 },
+            Transform::from_xyz(0.0, 0.0, 0.01),
+        ));
+}
+
+fn update_day_clock(time: Res<Time>, mut day_clock: ResMut<DayClock>, mut window: Single<&mut Window>) {
+    day_clock.fraction += time.delta_secs() / 60.0; // Example: 1 minute per second
+    if day_clock.fraction > 1.0 {
+        day_clock.fraction -= 1.0;
+    }
+
+    window.title = format!("Day Clock: {:.2}", day_clock.fraction);
+}
+
+fn update_lighting(day_clock: Res<DayClock>, lighting_settings: Res<LightingSettings>, mut lighting: ResMut<Lighting>) {
+    lighting.set_time(day_clock.fraction, &lighting_settings);
+}
+
+fn toggle_gizmos(
+    keys: Res<ButtonInput<KeyCode>>,
+    active: Option<Res<LumenGizmos>>,
+    mut saved: Local<LumenGizmos>,
+    mut commands: Commands,
+) {
+    if keys.just_pressed(KeyCode::KeyG) {
+        if let Some(settings) = active {
+            *saved = *settings;
+            commands.remove_resource::<LumenGizmos>();
+        } else {
+            commands.insert_resource(*saved);
+        }
+    } else if keys.just_pressed(KeyCode::KeyH) {
+        let all_layers = LumenGizmos::all();
+
+        if active.as_deref() == Some(&all_layers) {
+            commands.insert_resource(LumenGizmos::default());
+        } else {
+            commands.insert_resource(all_layers);
+        }
+    }
+}

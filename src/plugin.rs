@@ -1,5 +1,9 @@
+#[cfg(feature = "gizmos")]
+use bevy::camera::{CameraUpdateSystems, visibility::VisibilitySystems};
 use bevy::prelude::*;
 
+#[cfg(feature = "gizmos")]
+use crate::{resources::LumenGizmos, systems::draw_gizmos};
 use crate::{
     resources::{IlluminationGrid, Lighting, LightingSettings, RoofIndex, ShadowIndex},
     sets::{LumenFixedUpdateSet, LumenPostUpdateSet},
@@ -43,5 +47,16 @@ impl Plugin for LumenPlugin {
                 .run_if(resource_exists::<IlluminationGrid>),
         )
         .add_systems(FixedUpdate, sync_grid_lights.in_set(LumenFixedUpdateSet::Sync));
+
+        #[cfg(feature = "gizmos")]
+        app.add_systems(
+            PostUpdate,
+            draw_gizmos
+                .after(LumenPostUpdateSet::SyncCasters)
+                .after(CameraUpdateSystems)
+                .after(VisibilitySystems::MarkNewlyHiddenEntitiesInvisible)
+                .run_if(resource_exists::<LumenGizmos>)
+                .run_if(resource_exists::<GizmoConfigStore>),
+        );
     }
 }
