@@ -8,6 +8,8 @@ use crate::types::{OccluderShape, ShadowFootprint, ShadowMobility};
 pub struct ShadowCaster {
     /// Local-space footprint of the object.
     pub shape: OccluderShape,
+    /// Position and orientation of the footprint relative to the entity.
+    pub local_transform: Isometry2d,
     /// Base height, in metres.
     pub base_height: f32,
     /// Top above the ground, in metres.
@@ -18,43 +20,30 @@ pub struct ShadowCaster {
     pub mobility: ShadowMobility,
 }
 
-impl ShadowCaster {
-    /// Create a shadow caster with both elevations measured from the ground.
-    ///
-    /// A valid footprint requires finite heights satisfying `0.0 <= base_height < top_height`.
-    #[must_use]
-    pub const fn new(shape: OccluderShape, top_height: f32, mobility: ShadowMobility) -> Self {
+impl Default for ShadowCaster {
+    fn default() -> Self {
         Self {
-            shape,
+            shape: OccluderShape::Rect(Vec2::ONE),
+            local_transform: Isometry2d::IDENTITY,
             base_height: 0.0,
-            top_height,
+            top_height: 1.0,
             opacity: 1.0,
-            mobility,
+            mobility: ShadowMobility::Static,
         }
     }
+}
 
-    /// Set the bottom elevation in metres without changing the top elevation.
-    #[must_use]
-    pub const fn with_base_height(mut self, base_height: f32) -> Self {
-        self.base_height = base_height;
-        self
-    }
-
-    /// Set opacity.
+impl ShadowCaster {
+    /// Project the local footprint into world XY.
     ///
-    /// Rendering clamps finite values to zero through one.
-    #[must_use]
-    pub const fn with_opacity(mut self, opacity: f32) -> Self {
-        self.opacity = opacity;
-        self
-    }
-
-    /// Project local XY into world XY.
-    ///
-    /// Returns `None` for invalid heights, non-finite coordinates and collapsed outlines.
+    /// Returns `None` for invalid heights, invalid transforms or collapsed outlines.
     #[must_use]
     pub fn footprint(&self, transform: &GlobalTransform) -> Option<ShadowFootprint> {
-        if !self.base_height.is_finite()
+        let local = self.local_transform;
+
+        if !local.translation.is_finite()
+            || !local.rotation.is_normalized()
+            || !self.base_height.is_finite()
             || !self.top_height.is_finite()
             || self.base_height < 0.0
             || self.base_height >= self.top_height
@@ -62,8 +51,17 @@ impl ShadowCaster {
             return None;
         }
 
+        let footprint_transform = if local == Isometry2d::IDENTITY {
+            *transform
+        } else {
+            let translation = local.translation.extend(0.0);
+            let rotation = Quat::from_rotation_z(local.rotation.as_radians());
+
+            transform.mul_transform(Transform::from_translation(translation).with_rotation(rotation))
+        };
+
         Some(ShadowFootprint {
-            vertices: self.shape.world_outline(transform)?,
+            vertices: self.shape.world_outline(&footprint_transform)?,
             base_height: self.base_height,
             top_height: self.top_height,
         })

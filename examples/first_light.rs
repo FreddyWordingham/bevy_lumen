@@ -62,7 +62,12 @@ fn spawn_block(mut commands: Commands) {
     commands.spawn((
         Sprite::from_color(Color::srgb(0.94, 0.46, 0.19), footprint),
         Transform::from_xyz(0.0, 0.0, 1.0),
-        ShadowCaster::new(OccluderShape::Rect(footprint), top_height, ShadowMobility::Static),
+        ShadowCaster {
+            shape: OccluderShape::Rect(footprint),
+            top_height,
+            mobility: ShadowMobility::Static,
+            ..default()
+        },
         ShadowReceiver::Top { height: top_height },
     ));
 }

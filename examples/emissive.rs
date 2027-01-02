@@ -13,7 +13,7 @@ fn main() {
     App::new()
         .add_plugins((DefaultPlugins, CameraPlugin, LumenPlugin))
         .init_resource::<DayClock>()
-        .add_systems(Startup, (spawn_camera, spawn_terrain, spawn_block, spawn_lights))
+        .add_systems(Startup, (spawn_camera, spawn_terrain, spawn_altar))
         .add_systems(
             Update,
             (
@@ -67,31 +67,18 @@ fn spawn_terrain(mut commands: Commands) {
     }
 }
 
-fn spawn_block(mut commands: Commands) {
-    let footprint = Vec2::splat(2.0);
-    let top_height = 2.0;
-
-    commands.spawn((
-        Sprite::from_color(Color::srgb(0.94, 0.46, 0.19), footprint),
-        Transform::from_xyz(0.0, 0.0, 1.0),
-        ShadowCaster::new(OccluderShape::Rect(footprint), top_height, ShadowMobility::Static),
-        ShadowReceiver::Top { height: top_height },
-    ));
-}
-
 const ALTAR_LIGHT_INTENSITY: f32 = 0.2;
 
-fn spawn_lights(mut commands: Commands, asset_server: Res<AssetServer>) {
+fn spawn_altar(mut commands: Commands, asset_server: Res<AssetServer>) {
     let artwork_size = vec2(3.0, 2.6);
     let light_colour = LinearRgba::rgb(0.55, 1.0, 0.25);
-    let footprint = vec2(2.7, 1.8);
     let top_height = 1.0;
 
     // The altar receives the same lighting as the floor.
     commands
         .spawn((
             Sprite {
-                image: asset_server.load("alter.png"),
+                image: asset_server.load("altar.png"),
                 custom_size: Some(artwork_size),
                 ..default()
             },
@@ -99,8 +86,14 @@ fn spawn_lights(mut commands: Commands, asset_server: Res<AssetServer>) {
                 intensity: ALTAR_LIGHT_INTENSITY,
                 ..PointLight::new(7.0, light_colour)
             },
-            Transform::from_xyz(-2.5, 1.5, 2.0),
-            ShadowCaster::new(OccluderShape::Rect(footprint), top_height, ShadowMobility::Static),
+            Transform::from_xyz(0.0, 0.0, 2.0),
+            ShadowCaster {
+                shape: OccluderShape::Rect(vec2(2.75, 1.2)),
+                top_height,
+                mobility: ShadowMobility::Static,
+                local_transform: Isometry2d::from_xy(0.0, -0.55),
+                ..default()
+            },
             ShadowReceiver::Top { height: top_height },
         ))
         .with_child((
